@@ -227,7 +227,8 @@ pub(crate) fn probe_writable(dir: &Path, label: &str) -> Result<(), String> {
 /// contents are not inspected here; that happens later inside the ACME client.
 pub(crate) fn probe_readable_file(path: &Path, label: &str) -> Result<(), String> {
     use std::io::Read as _;
-    let mut f = fs::File::open(path).map_err(|e| format!("{label} {path:?} is not readable: {e}"))?;
+    let mut f =
+        fs::File::open(path).map_err(|e| format!("{label} {path:?} is not readable: {e}"))?;
     // Attempt a 1-byte read to catch filesystems where open() succeeds but
     // the first read() fails (e.g. broken-NFS, some FUSE mounts).
     // Ok(0) (empty file) is still treated as readable.
