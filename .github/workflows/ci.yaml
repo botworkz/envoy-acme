@@ -274,6 +274,79 @@ jobs:
       if: always()
       run: docker compose down -v
 
+  diagnose-glibc:
+    name: diagnose-glibc (${{ matrix.name }})
+    runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.container || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-24.04
+            name: ubuntu-24.04
+          - runs-on: ubuntu-22.04
+            name: ubuntu-22.04
+          - runs-on: ubuntu-latest
+            container: debian:bookworm
+            name: debian-bookworm
+    steps:
+    - name: Install system packages (debian:bookworm container only)
+      if: ${{ matrix.container == 'debian:bookworm' }}
+      run: |
+        apt-get update -qq
+        apt-get install -y --no-install-recommends \
+          clang libclang-dev pkg-config build-essential curl ca-certificates git
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Print environment
+      run: |
+        cat /etc/os-release
+        ldd --version | head -1
+        rustc --version --verbose
+        clang --version || true
+    - name: Build (clean, no cache)
+      run: cargo build --release --target=x86_64-unknown-linux-gnu
+    - name: Diagnose glibc floor
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="$(find target/*/build/envoy-proxy-dynamic-modules-rust-sdk-*/build-script-build \
+                -maxdepth 0 -type f 2>/dev/null | head -1 || true)"
+        LIB="target/x86_64-unknown-linux-gnu/release/libenvoy_acme.so"
+        found=0
+        for target in "${BIN}" "${LIB}"; do
+          [[ -z "${target}" || ! -f "${target}" ]] && continue
+          found=1
+          echo "===================================================="
+          echo "=== ${target}"
+          echo "===================================================="
+          echo "--- file"
+          file "${target}"
+          echo "--- ldd"
+          ldd "${target}" || true
+          echo "--- NEEDED entries (readelf -d)"
+          readelf -d "${target}" | grep -E 'NEEDED|SONAME' || true
+          echo "--- highest GLIBC symbol referenced by this binary"
+          objdump -T "${target}" 2>/dev/null \
+            | awk '{print $NF}' \
+            | grep -oE 'GLIBC_2\.[0-9]+' \
+            | sort -V \
+            | tail -5 || true
+          echo "--- highest GLIBC symbol PER linked shared library"
+          while IFS= read -r lib; do
+            [[ -f "${lib}" ]] || continue
+            HIGH="$(objdump -T "${lib}" 2>/dev/null \
+                    | awk '{print $NF}' \
+                    | grep -oE 'GLIBC_2\.[0-9]+' \
+                    | sort -V | tail -1)"
+            printf '  %-8s  %s\n' "${HIGH:-none}" "${lib}"
+          done < <(ldd "${target}" 2>/dev/null | awk '/=>/ {print $3}' | sort -u)
+        done
+        if [[ ${found} -eq 0 ]]; then
+          echo "::error::build produced no artifacts — BIN and LIB are both absent"
+          exit 1
+        fi
+
   deny:
     runs-on: ubuntu-latest
     steps:
