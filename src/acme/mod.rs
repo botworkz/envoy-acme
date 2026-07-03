@@ -28,6 +28,17 @@ const KEY_FILE: &str = "key.pem";
 const SENTINEL_FILE: &str = "bundle.ok";
 const BACKOFF_FILE: &str = "backoff.json";
 const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Flatten the nested `Result` returned by `tokio::task::spawn_blocking`.
+///
+/// `spawn_blocking` returns `Result<T, JoinError>`; when `T` is itself
+/// `io::Result<()>` the double-`?` idiom is replaced by this helper so
+/// each call-site stays on one logical line.
+fn flatten_spawn_io(
+    result: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> std::io::Result<()> {
+    result.map_err(std::io::Error::other).and_then(|r| r)
+}
 const DEFAULT_HEARTBEAT_EVERY_TICKS: u32 = 60;
 const RECOVERY_REQUIRED_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -264,7 +275,13 @@ impl AcmeStateMachine {
     /// ```
     pub async fn tick_at(&mut self, now_unix: i64) -> Result<(), AcmeError> {
         let emit_heartbeat = self.should_emit_heartbeat();
-        tokio::fs::create_dir_all(&self.config.state_dir).await?;
+        tokio::fs::create_dir_all(&self.config.state_dir)
+            .await
+            .map_err(|e| AcmeError::IoContext {
+                op: "create_dir_all",
+                path: self.config.state_dir.clone(),
+                source: e,
+            })?;
 
         // Reload persisted backoff so that restarts respect next_retry_at.
         self.backoff = load_backoff(&self.config.state_dir).await;
@@ -517,10 +534,22 @@ impl AcmeStateMachine {
                 );
                 return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(AcmeError::IoContext {
+                    op: "read",
+                    path: sentinel_path,
+                    source: e,
+                })
+            }
         };
 
-        let cert_pem = tokio::fs::read(&cert_path).await?;
+        let cert_pem = tokio::fs::read(&cert_path)
+            .await
+            .map_err(|e| AcmeError::IoContext {
+                op: "read",
+                path: cert_path.clone(),
+                source: e,
+            })?;
         let expected = sha256_hex(&cert_pem);
         if sentinel != expected.as_bytes() {
             warn!(
@@ -531,7 +560,13 @@ impl AcmeStateMachine {
             return Ok(None);
         }
 
-        let key_pem = tokio::fs::read(&key_path).await?;
+        let key_pem = tokio::fs::read(&key_path)
+            .await
+            .map_err(|e| AcmeError::IoContext {
+                op: "read",
+                path: key_path.clone(),
+                source: e,
+            })?;
         let bundle = CertBundle { cert_pem, key_pem };
 
         if let Err(e) = validate_bundle(&self.config, &bundle) {
@@ -552,24 +587,45 @@ impl AcmeStateMachine {
         let cert_path = self.config.state_dir.join(CERT_FILE);
         let key_path = self.config.state_dir.join(KEY_FILE);
         let cert_pem = bundle.cert_pem.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::atomic_write::write_atomic(&cert_path, &cert_pem, false)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        let write_cert_path = cert_path.clone();
+        flatten_spawn_io(
+            tokio::task::spawn_blocking(move || {
+                crate::atomic_write::write_atomic(&cert_path, &cert_pem, false)
+            })
+            .await,
+        )
+        .map_err(|e| AcmeError::IoContext {
+            op: "write",
+            path: write_cert_path,
+            source: e,
+        })?;
         let key_pem = bundle.key_pem.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::atomic_write::write_atomic(&key_path, &key_pem, true)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        let write_key_path = key_path.clone();
+        flatten_spawn_io(
+            tokio::task::spawn_blocking(move || {
+                crate::atomic_write::write_atomic(&key_path, &key_pem, true)
+            })
+            .await,
+        )
+        .map_err(|e| AcmeError::IoContext {
+            op: "write",
+            path: write_key_path,
+            source: e,
+        })?;
         let sentinel_path = self.config.state_dir.join(SENTINEL_FILE);
         let sentinel = sha256_hex(&bundle.cert_pem).into_bytes();
-        tokio::task::spawn_blocking(move || {
-            crate::atomic_write::write_atomic(&sentinel_path, &sentinel, false)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        let write_sentinel_path = sentinel_path.clone();
+        flatten_spawn_io(
+            tokio::task::spawn_blocking(move || {
+                crate::atomic_write::write_atomic(&sentinel_path, &sentinel, false)
+            })
+            .await,
+        )
+        .map_err(|e| AcmeError::IoContext {
+            op: "write",
+            path: write_sentinel_path,
+            source: e,
+        })?;
         Ok(())
     }
 
@@ -633,9 +689,18 @@ async fn load_backoff(state_dir: &Path) -> BackoffState {
 async fn persist_backoff(state_dir: &Path, state: &BackoffState) -> Result<(), AcmeError> {
     let path = state_dir.join(BACKOFF_FILE);
     let bytes = serde_json::to_vec(state)?;
-    tokio::task::spawn_blocking(move || crate::atomic_write::write_atomic(&path, &bytes, false))
-        .await
-        .map_err(std::io::Error::other)??;
+    let write_path = path.clone();
+    flatten_spawn_io(
+        tokio::task::spawn_blocking(move || {
+            crate::atomic_write::write_atomic(&path, &bytes, false)
+        })
+        .await,
+    )
+    .map_err(|e| AcmeError::IoContext {
+        op: "write",
+        path: write_path,
+        source: e,
+    })?;
     Ok(())
 }
 

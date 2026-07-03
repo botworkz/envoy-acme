@@ -19,6 +19,17 @@ pub enum SinkError {
     Io(#[from] std::io::Error),
     #[error("persist error: {0}")]
     Persist(#[from] tempfile::PersistError),
+    /// An I/O operation that names both the operation and the file path.
+    ///
+    /// Used to give operators a single log line that identifies which file
+    /// could not be written, e.g. `io write "/var/lib/…/foo.secret.yaml": No such file or directory (os error 2)`.
+    #[error("io {op} {path:?}: {source}")]
+    IoContext {
+        op: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Error produced during an ACME certificate issuance or renewal attempt.
@@ -40,6 +51,17 @@ pub enum AcmeError {
     NoChallenge(String),
     #[error("issuance timed out")]
     Timeout,
+    /// An I/O operation that names both the operation and the file path.
+    ///
+    /// Used to give operators a single log line that identifies which file
+    /// caused the error, e.g. `io read "/var/lib/…/account.json": No such file or directory (os error 2)`.
+    #[error("io {op} {path:?}: {source}")]
+    IoContext {
+        op: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Error produced by the [`RuntimeBridge`](crate::runtime::RuntimeBridge) or during module bootstrap.
@@ -61,5 +83,59 @@ pub enum RuntimeError {
 impl From<envoy_dynamic_module_type_metrics_result> for RuntimeError {
     fn from(e: envoy_dynamic_module_type_metrics_result) -> Self {
         Self::Metrics(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn acme_error_io_context_display_contains_op_and_path() {
+        let path = PathBuf::from("/var/lib/envoy-acme/state/account.json");
+        let source = std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
+        let e = AcmeError::IoContext {
+            op: "read",
+            path: path.clone(),
+            source,
+        };
+        let msg = e.to_string();
+        assert!(
+            msg.contains("read"),
+            "Display should contain the operation, got: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{path:?}")),
+            "Display should contain the path (Debug-formatted), got: {msg}"
+        );
+        assert!(
+            msg.contains("No such file or directory"),
+            "Display should contain the underlying error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sink_error_io_context_display_contains_op_and_path() {
+        let path = PathBuf::from("/var/lib/envoy-acme/certs/example.test.secret.yaml");
+        let source = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied");
+        let e = SinkError::IoContext {
+            op: "write",
+            path: path.clone(),
+            source,
+        };
+        let msg = e.to_string();
+        assert!(
+            msg.contains("write"),
+            "Display should contain the operation, got: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{path:?}")),
+            "Display should contain the path (Debug-formatted), got: {msg}"
+        );
+        assert!(
+            msg.contains("Permission denied"),
+            "Display should contain the underlying error, got: {msg}"
+        );
     }
 }
