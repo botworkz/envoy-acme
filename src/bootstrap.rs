@@ -226,10 +226,14 @@ pub(crate) fn probe_writable(dir: &Path, label: &str) -> Result<(), String> {
 /// sufficient to confirm the path exists and the process can read it.  The
 /// contents are not inspected here; that happens later inside the ACME client.
 pub(crate) fn probe_readable_file(path: &Path, label: &str) -> Result<(), String> {
-    match fs::File::open(path) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("{label} {path:?} is not readable: {e}")),
-    }
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).map_err(|e| format!("{label} {path:?} is not readable: {e}"))?;
+    // Attempt a 1-byte read to catch filesystems where open() succeeds but
+    // the first read() fails (e.g. broken-NFS, some FUSE mounts).
+    // Ok(0) (empty file) is still treated as readable.
+    f.read(&mut [0u8; 1])
+        .map_err(|e| format!("{label} {path:?} is not readable: {e}"))?;
+    Ok(())
 }
 
 impl BootstrapExtensionConfig for AcmeBootstrapConfig {

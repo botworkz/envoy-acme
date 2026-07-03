@@ -85,6 +85,9 @@ pub(crate) fn inspect_state(
         };
     }
 
+    // The `reason` string is the operator-facing surface for this function.
+    // It must keep including the path and the underlying io error so operators can diagnose
+    // the problem without digging through source code.  Do not refactor these into bare `?`.
     let cert_pem = match std::fs::read(&cert_path) {
         Ok(cert) => cert,
         Err(e) => {
@@ -94,6 +97,7 @@ pub(crate) fn inspect_state(
         }
     };
 
+    // Same as above: reason must include path + io error.
     if let Err(e) = std::fs::read(&key_path) {
         return StateSummary::CertCachedButInvalid {
             reason: format!("failed to read key file for domain {domain}: {e}"),
@@ -649,6 +653,10 @@ impl AcmeStateMachine {
 
 async fn load_backoff(state_dir: &Path) -> BackoffState {
     let path = state_dir.join(BACKOFF_FILE);
+    // intentional: swallow io errors, log, and default — see tests
+    // (missing_backoff_json_defaults_silently, load_backoff_permission_denied_returns_default,
+    //  load_backoff_corrupt_file_rename_failure_returns_default). Wrapping in IoContext would
+    // change this behaviour; don't do that.
     match tokio::fs::read(&path).await {
         Ok(bytes) => match serde_json::from_slice::<BackoffState>(&bytes) {
             Ok(state) => state,
