@@ -97,7 +97,11 @@ fn filter_tokenless_challenges(body: Bytes) -> Bytes {
 /// `Account::create` / `Account::from_credentials` which use the system's
 /// native root certificates.
 fn build_custom_client(ca_path: &Path) -> Result<Box<dyn HttpClient>, AcmeError> {
-    let pem_bytes = std::fs::read(ca_path)?;
+    let pem_bytes = std::fs::read(ca_path).map_err(|e| AcmeError::IoContext {
+        op: "read",
+        path: ca_path.to_path_buf(),
+        source: e,
+    })?;
     let mut reader = std::io::Cursor::new(pem_bytes);
     let mut roots = RootCertStore::empty();
     for cert_result in rustls_pemfile::certs(&mut reader) {
@@ -131,7 +135,13 @@ pub async fn load_or_create_account(
     ca_file: Option<&Path>,
 ) -> Result<Account, AcmeError> {
     if path.exists() {
-        let data = tokio::fs::read(path).await?;
+        let data = tokio::fs::read(path)
+            .await
+            .map_err(|e| AcmeError::IoContext {
+                op: "read",
+                path: path.to_path_buf(),
+                source: e,
+            })?;
         let credentials: AccountCredentials = serde_json::from_slice(&data)?;
         return if let Some(ca_path) = ca_file {
             Ok(
@@ -163,9 +173,16 @@ pub async fn load_or_create_account(
 
     let bytes = serde_json::to_vec_pretty(&credentials)?;
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::atomic_write::write_atomic(&path, &bytes, true))
-        .await
-        .map_err(std::io::Error::other)??;
+    let write_path = path.clone();
+    super::flatten_spawn_io(
+        tokio::task::spawn_blocking(move || crate::atomic_write::write_atomic(&path, &bytes, true))
+            .await,
+    )
+    .map_err(|e| AcmeError::IoContext {
+        op: "write",
+        path: write_path,
+        source: e,
+    })?;
     Ok(account)
 }
 
@@ -384,7 +401,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("missing.pem");
         let result = build_custom_client(&missing);
-        assert!(matches!(result, Err(AcmeError::Io(_))));
+        assert!(matches!(
+            result,
+            Err(AcmeError::IoContext { op: "read", .. })
+        ));
     }
 
     #[test]
@@ -667,8 +687,8 @@ mod tests {
             .expect("restore perms");
 
         assert!(
-            matches!(result, Err(AcmeError::Io(_))),
-            "expected Io error, got non-Io result"
+            matches!(result, Err(AcmeError::IoContext { op: "write", .. })),
+            "expected IoContext write error, got non-Io result"
         );
     }
 }

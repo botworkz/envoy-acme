@@ -47,6 +47,12 @@ impl AcmeBootstrapConfig {
                 return Err(RuntimeError::Bootstrap(e));
             }
         }
+        if let Some(ca_path) = &config.acme.directory_ca_file {
+            if let Err(e) = probe_readable_file(ca_path, "acme.directory_ca_file") {
+                envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!("envoy-acme: {e}");
+                return Err(RuntimeError::Bootstrap(e));
+            }
+        }
         warn_if_state_dir_too_permissive(&config.acme.state_dir);
         warn_if_state_and_cert_dirs_differ_filesystems(
             &config.acme.state_dir,
@@ -208,6 +214,22 @@ pub(crate) fn probe_writable(dir: &Path, label: &str) -> Result<(), String> {
     fs::write(&probe, b"").map_err(|e| format!("{label} {dir:?} is not writable: {e}"))?;
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+/// Verify that `path` exists and is readable.
+///
+/// Used at bootstrap to fail fast when a config-supplied file (e.g.
+/// `directory_ca_file`) does not exist or cannot be opened, rather than
+/// silently failing every issuance attempt at runtime.
+///
+/// Successfully opening the file (and immediately dropping the handle) is
+/// sufficient to confirm the path exists and the process can read it.  The
+/// contents are not inspected here; that happens later inside the ACME client.
+pub(crate) fn probe_readable_file(path: &Path, label: &str) -> Result<(), String> {
+    match fs::File::open(path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{label} {path:?} is not readable: {e}")),
+    }
 }
 
 impl BootstrapExtensionConfig for AcmeBootstrapConfig {
@@ -845,7 +867,117 @@ mod tests {
     }
 
     // =========================================================================
-    // Test D: AcmeBootstrapConfig::new — metrics::init returns Err
+    // Tests D1-D3: AcmeBootstrapConfig::new — directory_ca_file validation
+    // =========================================================================
+
+    /// D1: directory_ca_file is None → bootstrap proceeds without checking the file.
+    #[test]
+    fn new_bootstrap_config_no_ca_file_proceeds() {
+        let _guard = metrics::test_lock();
+        metrics::reset_test_state();
+
+        let state_tmp = tempfile::tempdir().unwrap();
+        let cert_tmp = tempfile::tempdir().unwrap();
+
+        // test_config already sets directory_ca_file: None
+        let config = test_config(state_tmp.path(), cert_tmp.path());
+        assert!(config.acme.directory_ca_file.is_none());
+
+        let tick_seconds = config.acme.tick_seconds;
+        let mut timer = MockEnvoyBootstrapExtensionTimer::new();
+        timer
+            .expect_enable()
+            .once()
+            .withf(move |d| {
+                let min = Duration::from_secs((tick_seconds as f64 * 0.9) as u64);
+                let max = Duration::from_secs((tick_seconds as f64 * 1.1) as u64);
+                *d >= min && *d <= max
+            })
+            .return_const(());
+        let mut envoy_config = make_bootstrap_mock(timer);
+
+        let bc = AcmeBootstrapConfig::new(&mut envoy_config, config)
+            .expect("bootstrap should succeed when directory_ca_file is None");
+
+        bc.runtime.shutdown().unwrap();
+        bc.runtime.join_for_test();
+    }
+
+    /// D2: directory_ca_file points at an existing readable file → bootstrap proceeds.
+    #[test]
+    fn new_bootstrap_config_ca_file_exists_proceeds() {
+        let _guard = metrics::test_lock();
+        metrics::reset_test_state();
+
+        let state_tmp = tempfile::tempdir().unwrap();
+        let cert_tmp = tempfile::tempdir().unwrap();
+
+        // Write a placeholder CA file.
+        let ca_file = state_tmp.path().join("ca.pem");
+        std::fs::write(&ca_file, b"# placeholder\n").unwrap();
+
+        let mut config = test_config(state_tmp.path(), cert_tmp.path());
+        config.acme.directory_ca_file = Some(ca_file);
+
+        let tick_seconds = config.acme.tick_seconds;
+        let mut timer = MockEnvoyBootstrapExtensionTimer::new();
+        timer
+            .expect_enable()
+            .once()
+            .withf(move |d| {
+                let min = Duration::from_secs((tick_seconds as f64 * 0.9) as u64);
+                let max = Duration::from_secs((tick_seconds as f64 * 1.1) as u64);
+                *d >= min && *d <= max
+            })
+            .return_const(());
+        let mut envoy_config = make_bootstrap_mock(timer);
+
+        let bc = AcmeBootstrapConfig::new(&mut envoy_config, config)
+            .expect("bootstrap should succeed when directory_ca_file exists and is readable");
+
+        bc.runtime.shutdown().unwrap();
+        bc.runtime.join_for_test();
+    }
+
+    /// D3: directory_ca_file points at a nonexistent path → RuntimeError::Bootstrap
+    /// whose message contains the label and the path.
+    #[test]
+    fn new_bootstrap_config_ca_file_missing_fails() {
+        let _guard = metrics::test_lock();
+        metrics::reset_test_state();
+
+        let state_tmp = tempfile::tempdir().unwrap();
+        let cert_tmp = tempfile::tempdir().unwrap();
+
+        let missing_ca = state_tmp.path().join("nonexistent").join("ca.pem");
+
+        let mut config = test_config(state_tmp.path(), cert_tmp.path());
+        config.acme.directory_ca_file = Some(missing_ca.clone());
+
+        let mut envoy_config = MockEnvoyBootstrapExtensionConfig::new();
+        let err = match AcmeBootstrapConfig::new(&mut envoy_config, config) {
+            Ok(_) => panic!("should have failed with missing ca file"),
+            Err(e) => e,
+        };
+
+        assert!(
+            matches!(err, RuntimeError::Bootstrap(_)),
+            "expected RuntimeError::Bootstrap, got: {err:?}"
+        );
+        if let RuntimeError::Bootstrap(msg) = &err {
+            assert!(
+                msg.contains("acme.directory_ca_file"),
+                "error should name the offending field, got: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{missing_ca:?}")),
+                "error should contain the path, got: {msg}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // Test E: AcmeBootstrapConfig::new — metrics::init returns Err
     // =========================================================================
     // Failure is injected via define_counter_vec returning a non-success result.
     // StateLock + probe_writables succeed first; no RuntimeBridge thread is spawned.
