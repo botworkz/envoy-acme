@@ -93,7 +93,13 @@ impl FilesystemSink {
 
         let yaml = serde_yaml::to_string(&payload).map_err(std::io::Error::other)?;
 
-        crate::atomic_write::write_atomic(&secret_path, yaml.as_bytes(), true)?;
+        crate::atomic_write::write_atomic(&secret_path, yaml.as_bytes(), true).map_err(|e| {
+            SinkError::IoContext {
+                op: "write",
+                path: secret_path,
+                source: e,
+            }
+        })?;
         Ok(())
     }
 }
