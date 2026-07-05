@@ -67,19 +67,9 @@ jobs:
       if: steps.tarpaulin_install.outcome != 'success'
       run: cargo install cargo-tarpaulin --locked
     - name: Run unit test coverage
-      # --exclude-files: see CONTRIBUTING.md "Coverage exclusions" — reserved
-      # for code that genuinely cannot be unit-tested (currently only FFI
-      # entry points in src/lib.rs).
-      run: |
-        cargo tarpaulin \
-          --workspace \
-          --exclude-files 'src/lib.rs' \
-          --exclude-files 'src/acme/account_test_server.rs' \
-          --timeout 180 \
-          --fail-under 90 \
-          --out Xml --out Html \
-          --output-dir target/tarpaulin \
-          --skip-clean
+      # Configuration lives in tarpaulin.toml; see CONTRIBUTING.md
+      # "Coverage exclusions" for the exclusion policy.
+      run: cargo tarpaulin
     - name: Upload coverage report
       uses: actions/upload-artifact@v4
       with:
