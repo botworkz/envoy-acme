@@ -13,18 +13,10 @@ test:
 	cargo test
 
 coverage:
-	# --exclude-files: see CONTRIBUTING.md "Coverage exclusions" — reserved
-	# for code that genuinely cannot be unit-tested (currently only FFI
-	# entry points in src/lib.rs).
-	cargo tarpaulin \
-		--workspace \
-		--exclude-files 'src/lib.rs' \
-		--exclude-files 'src/acme/account_test_server.rs' \
-		--timeout 180 \
-		--fail-under 90 \
-		--out Html \
-		--output-dir target/tarpaulin \
-		--skip-clean
+	# Configuration lives in tarpaulin.toml (canonical `[report]`
+	# profile); see CONTRIBUTING.md "Coverage exclusions" for the
+	# exclusion policy.
+	cargo tarpaulin
 
 check: fmt clippy test
 
