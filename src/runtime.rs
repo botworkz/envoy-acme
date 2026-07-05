@@ -124,13 +124,13 @@ impl RuntimeBridge {
                                 }
                                 // After each tick attempt (success or failure),
                                 // read and reset the coalesced-drop counter so
-                                // `attempt` in the next coalescing
-                                // log reflects only drops since this run.
+                                // `dropped_ticks` in the next coalescing log
+                                // reflects only drops since this run.
                                 let dropped =
                                     dropped_tick_count_thread.swap(0, Ordering::Relaxed);
                                 if dropped > 0 {
                                     tracing::debug!(
-                                        attempt = dropped,
+                                        dropped_ticks = dropped,
                                         "envoy-acme: tick(s) coalesced while previous run was in flight"
                                     );
                                 }
@@ -187,7 +187,7 @@ impl RuntimeBridge {
                 // A tick is already in flight (or queued); coalesce this one.
                 let count = self.dropped_tick_count.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::debug!(
-                    attempt = count,
+                    dropped_ticks = count,
                     "envoy-acme: tick coalesced — previous tick still running"
                 );
                 Ok(())
@@ -401,7 +401,7 @@ mod tests {
     }
 
     /// When a `Tick` is coalesced, `tick()` emits a `debug!` log with the
-    /// field `attempt`.
+    /// field `dropped_ticks`.
     #[test]
     #[traced_test]
     fn tick_coalescing_emits_debug_log() {
@@ -430,7 +430,7 @@ mod tests {
         // the `tick()` call).
         assert!(logs_contain("tick coalesced"));
         // The structured field must reflect exactly one drop since the last run.
-        assert!(logs_contain("attempt=1"));
+        assert!(logs_contain("dropped_ticks=1"));
 
         runtime.shutdown().expect("shutdown should send");
         runtime.join_for_test();

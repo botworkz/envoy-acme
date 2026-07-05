@@ -41,6 +41,7 @@ Use these field names at call sites:
 | `not_after_unix` | Unix timestamp of cert expiry |
 | `days_until_renewal` | Signed integer |
 | `attempt` | Retry / attempt counter |
+| `dropped_ticks` | Count of scheduler tick(s) coalesced because a previous tick was still running |
 | `duration_ms` | Elapsed time in milliseconds |
 | `path` | Filesystem path, recorded with `%` |
 | `token` | ACME challenge token (only in debug/trace) |
