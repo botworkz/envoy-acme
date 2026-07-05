@@ -808,11 +808,12 @@ mod tests {
         };
 
         assert!(
-            matches!(err, RuntimeError::LockAcquisition(_)),
+            matches!(err, RuntimeError::LockAcquisition { .. }),
             "expected LockAcquisition, got: {err:?}"
         );
-        if let RuntimeError::LockAcquisition(e) = &err {
-            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+        if let RuntimeError::LockAcquisition { op, source, .. } = &err {
+            assert_eq!(*op, "flock");
+            assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock);
         }
 
         bc1.runtime.shutdown().unwrap();

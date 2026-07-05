@@ -67,8 +67,20 @@ pub enum AcmeError {
 /// Error produced by the [`RuntimeBridge`](crate::runtime::RuntimeBridge) or during module bootstrap.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
-    #[error("failed to acquire state_dir lock: {0}")]
-    LockAcquisition(#[from] std::io::Error),
+    /// I/O error while acquiring `state_dir/.lock`.
+    ///
+    /// Carries the specific operation (`create_dir_all`, `open`, `flock`,
+    /// `set_len`, `write`, `sync_all`) and the path that failed, so operators
+    /// can distinguish "state_dir is unreachable" from "lockfile is not
+    /// owner-writable by the running uid" etc. — an intentional match for the
+    /// `IoContext` variants on `SinkError` and `AcmeError`.
+    #[error("failed to acquire state_dir lock ({op} {path:?}): {source}")]
+    LockAcquisition {
+        op: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("runtime thread already stopped")]
     Stopped,
     #[error("{0}")]
