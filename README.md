@@ -74,6 +74,7 @@ See [docs/operator/configuration.md](docs/operator/configuration.md) for the ful
 - [Deployment](docs/operator/deployment.md) — Docker image, UID handling
 - [Security](docs/operator/security.md) — `state_dir` permissions, env-var overrides
 - [Metrics](docs/operator/metrics.md) — Prometheus stats, recommended alerts
+- [Logging](docs/operator/logging.md) — tracing API, Envoy sink, field vocabulary
 - [Release verification](docs/operator/release-verification.md) — cosign, SLSA attestations
 
 ## Changes
@@ -87,4 +88,3 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE).
-

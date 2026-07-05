@@ -43,13 +43,13 @@ impl AcmeBootstrapConfig {
             (&config.acme.cert_sink.cert_dir, "acme.cert_sink.cert_dir"),
         ] {
             if let Err(e) = probe_writable(dir, label) {
-                envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!("envoy-acme: {e}");
+                tracing::error!(error = %e, "envoy-acme: bootstrap probe failed");
                 return Err(RuntimeError::Bootstrap(e));
             }
         }
         if let Some(ca_path) = &config.acme.directory_ca_file {
             if let Err(e) = probe_readable_file(ca_path, "acme.directory_ca_file") {
-                envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!("envoy-acme: {e}");
+                tracing::error!(error = %e, "envoy-acme: bootstrap probe failed");
                 return Err(RuntimeError::Bootstrap(e));
             }
         }
@@ -134,14 +134,14 @@ fn warn_if_state_dir_too_permissive(state_dir: &Path) {
     let leaked = mode & 0o077;
     if leaked != 0 {
         tracing::warn!(
-            state_dir = %state_dir.display(),
-            mode = format!("{:04o}", mode),
-            leaked_bits = format!("{:04o}", leaked),
+            path = %state_dir.display(),
+            reason = "group- or world-accessible",
+            mode = format!("{mode:04o}"),
+            leaked_bits = format!("{leaked:04o}"),
             "envoy-acme: state_dir is group- or world-accessible; \
              account.json and backoff.json may be readable to other local users. \
-             Recommended: chmod 0700 {}. \
-             Set ENVOY_ACME_ALLOW_INSECURE_STATE_DIR=1 to suppress this warning.",
-            state_dir.display(),
+             Recommended: chmod 0700. \
+             Set ENVOY_ACME_ALLOW_INSECURE_STATE_DIR=1 to suppress this warning."
         );
     }
 }
@@ -182,7 +182,8 @@ fn warn_if_state_and_cert_dirs_differ_filesystems(state_dir: &Path, cert_dir: &P
     };
     if state_meta.dev() != cert_meta.dev() {
         tracing::warn!(
-            state_dir = %state_dir.display(),
+            path = %state_dir.display(),
+            reason = "different filesystems",
             state_dev = state_meta.dev(),
             cert_dir = %cert_dir.display(),
             cert_dev = cert_meta.dev(),
@@ -260,7 +261,7 @@ impl BootstrapExtensionConfig for AcmeBootstrapConfig {
             self.runtime.is_alive(),
             &self.last_dead_runtime_log,
             Instant::now(),
-            |msg| envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!("{msg}"),
+            |msg| tracing::error!(reason = %msg, "envoy-acme: runtime tick failed"),
         );
         // Add ±10 % random jitter to the next tick interval so that multiple
         // instances that started at the same moment don't stay in lockstep.
@@ -336,16 +337,20 @@ impl BootstrapExtension for AcmeBootstrapExtension {
         }
 
         if let Err(e) = self.runtime.start() {
-            envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!(
-                "envoy-acme: on_server_initialized start failed: {e}"
+            tracing::error!(
+                error = %e,
+                event = "on-server-initialized",
+                "envoy-acme: runtime start failed"
             );
         }
     }
 
     fn on_drain_started(&mut self, _envoy_extension: &mut dyn EnvoyBootstrapExtension) {
         if let Err(e) = self.runtime.shutdown() {
-            envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!(
-                "envoy-acme: drain shutdown failed: {e}"
+            tracing::error!(
+                error = %e,
+                event = "on-drain-started",
+                "envoy-acme: runtime shutdown failed"
             );
         }
     }
@@ -1314,7 +1319,7 @@ mod tests {
         runtime.join_for_test();
 
         // on_server_initialized calls runtime.start(); the Err branch must be
-        // reached without panicking (the error is logged via envoy_log_error!).
+        // reached without panicking (the error is logged via tracing::error!).
         let mut ext = AcmeBootstrapExtension {
             runtime: runtime.clone(),
             domains: vec!["example.test".into()],

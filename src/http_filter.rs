@@ -96,15 +96,19 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for AcmeHttpFilter {
         // both HTTP/1 and HTTP/2 connections, so querying `:authority` alone
         // covers both protocol versions.
         let Some(authority) = envoy.get_request_header_value(":authority") else {
-            tracing::debug!("acme: missing :authority header, falling through");
+            tracing::debug!(
+                reason = "missing :authority header",
+                "acme: falling through"
+            );
             return abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
         };
         let host = normalize_host(authority.as_slice());
         if !self.domains.contains(&host) {
             // tarpaulin: macro-internal lines not instrumented without a subscriber.
             tracing::debug!(
-                host = %host,
-                "acme: host not in configured domains, falling through"
+                domain = %host,
+                reason = "not in configured domains",
+                "acme: falling through"
             );
             return abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
         }

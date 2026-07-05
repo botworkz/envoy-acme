@@ -24,6 +24,7 @@ mod challenge_store;
 mod config;
 mod errors;
 mod http_filter;
+mod logging;
 mod metrics;
 mod runtime;
 mod state_lock;
@@ -36,8 +37,15 @@ use crate::bootstrap::AcmeBootstrapConfig;
 use crate::http_filter::AcmeHttpFilterConfig;
 
 fn program_init() -> bool {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(crate::logging::EnvoyBridgeLayer::new())
         .try_init();
 
     // rustls 0.23 requires a process-wide CryptoProvider to be installed
@@ -78,7 +86,7 @@ fn new_bootstrap_extension_config(
     let cfg = match crate::config::Config::from_bytes(config) {
         Ok(c) => c,
         Err(e) => {
-            envoy_log_error!("envoy-acme: invalid bootstrap config: {e}");
+            tracing::error!(error = %e, "envoy-acme: invalid bootstrap config");
             return None;
         }
     };
@@ -88,7 +96,7 @@ fn new_bootstrap_extension_config(
     match AcmeBootstrapConfig::new(envoy_config, cfg) {
         Ok(v) => Some(Box::new(v)),
         Err(e) => {
-            envoy_log_error!("envoy-acme: failed to initialize bootstrap config: {e}");
+            tracing::error!(error = %e, "envoy-acme: failed to initialize bootstrap config");
             None
         }
     }
