@@ -1,7 +1,51 @@
-// No-op stubs for every `envoy_dynamic_module_callback_*` symbol declared in the
-// envoy-proxy-dynamic-modules-rust-sdk ABI. These satisfy the linker when cargo
-// tarpaulin (or any coverage tool) forces all SDK code live at link time.
-// At runtime in production, Envoy itself provides the real implementations.
+//! No-op stubs for every `envoy_dynamic_module_callback_*` symbol declared in
+//! the `envoy-proxy-dynamic-modules-rust-sdk` ABI.
+//!
+//! # Purpose
+//!
+//! When Envoy loads a Rust dynamic module via `dlopen`, it provides real
+//! implementations for the `envoy_dynamic_module_callback_*` C symbols the
+//! SDK declares. Under `cargo test`, normal dead-code elimination prunes the
+//! SDK's unused `Drop` impls (for types like `EnvoyClusterSchedulerImpl`,
+//! `EnvoyBootstrapExtensionTimerImpl`, `EnvoyHttpFilterSchedulerImpl`,
+//! `EnvoyChildSpanImpl`, `EnvoyNetworkFilterImpl`, and others), so nothing
+//! demands those callbacks and tests link cleanly.
+//!
+//! Under `cargo tarpaulin` (both `Ptrace` and `Llvm` engines), the build
+//! forces full-linking of the SDK archive. The `Drop` glue for those unused
+//! types stays live at link time and the linker demands the callback
+//! symbols. That's what this crate provides: weakly-defined no-op
+//! implementations so the link succeeds. Under `cargo test` they're
+//! harmless; the DCE that prunes the Drop glue also elides these bodies.
+//!
+//! # Consumption
+//!
+//! Add as a `dev-dependency` in the consumer's `Cargo.toml`:
+//!
+//! ```toml
+//! [dev-dependencies]
+//! envoy-dynamic-modules-test-stubs = { path = "../envoy-dynamic-modules-test-stubs" }
+//! ```
+//!
+//! Then in the consumer's `lib.rs` (or wherever appropriate under
+//! `#[cfg(test)]`):
+//!
+//! ```ignore
+//! #[cfg(test)]
+//! extern crate envoy_dynamic_modules_test_stubs as _;
+//! ```
+//!
+//! The `extern crate ... as _;` form pulls in the crate for its
+//! `#[no_mangle]` symbol side-effects without introducing any name into
+//! scope. It's the standard idiom for link-only test dependencies.
+//!
+//! # Status
+//!
+//! Currently used by [`envoy-acme`](../envoy-acme). Any Rust dyn-module that
+//! wants `cargo tarpaulin` coverage against the same SDK hits the same wall
+//! and needs the same stubs. This crate is a candidate for eventual upstream
+//! contribution to `envoy-proxy-dynamic-modules-rust-sdk` as a
+//! `test-support` feature. Not published to crates.io.
 #![allow(non_snake_case)]
 #![allow(unsafe_code)]
 #![allow(unused_variables)]

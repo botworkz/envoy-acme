@@ -16,6 +16,10 @@
 // the lint cannot be suppressed per-invocation because #[allow] on a macro call is
 // ignored for code generated inside the macro.
 #![allow(unpredictable_function_pointer_comparisons)]
+
+#[cfg(test)]
+extern crate envoy_dynamic_modules_test_stubs as _;
+
 mod acme;
 mod atomic_write;
 mod bootstrap;
@@ -28,14 +32,19 @@ mod logging;
 mod metrics;
 mod runtime;
 mod state_lock;
-#[cfg(test)]
-mod test_stubs;
 
-use envoy_proxy_dynamic_modules_rust_sdk::*;
+#[cfg(not(test))]
+use envoy_proxy_dynamic_modules_rust_sdk::{
+    http::{EnvoyHttpFilter, EnvoyHttpFilterConfig, HttpFilterConfig},
+    BootstrapExtensionConfig, EnvoyBootstrapExtensionConfig,
+};
 
+#[cfg(not(test))]
 use crate::bootstrap::AcmeBootstrapConfig;
+#[cfg(not(test))]
 use crate::http_filter::AcmeHttpFilterConfig;
 
+#[cfg(not(test))]
 fn program_init() -> bool {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -65,11 +74,12 @@ fn program_init() -> bool {
 // The submodule below provides a scoped `#![allow(missing_docs)]` so the
 // generated function does not trigger the crate-level deny, while keeping
 // the lint active for all hand-written `pub` items.
+#[cfg(not(test))]
 mod _init {
     #![allow(missing_docs)]
 
     use super::{new_bootstrap_extension_config, new_http_filter_config, program_init};
-    use envoy_proxy_dynamic_modules_rust_sdk::*;
+    use envoy_proxy_dynamic_modules_rust_sdk::declare_all_init_functions;
 
     declare_all_init_functions!(
       program_init,
@@ -78,6 +88,7 @@ mod _init {
     );
 }
 
+#[cfg(not(test))]
 fn new_bootstrap_extension_config(
     envoy_config: &mut dyn EnvoyBootstrapExtensionConfig,
     _name: &str,
@@ -102,10 +113,11 @@ fn new_bootstrap_extension_config(
     }
 }
 
-fn new_http_filter_config<EC: http::EnvoyHttpFilterConfig, EHF: http::EnvoyHttpFilter>(
+#[cfg(not(test))]
+fn new_http_filter_config<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     _envoy: &mut EC,
     _name: &str,
     config: &[u8],
-) -> Option<Box<dyn http::HttpFilterConfig<EHF>>> {
+) -> Option<Box<dyn HttpFilterConfig<EHF>>> {
     Some(Box::new(AcmeHttpFilterConfig::from_bytes(config)))
 }

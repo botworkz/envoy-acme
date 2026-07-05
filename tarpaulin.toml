@@ -1,0 +1,22 @@
+# cargo-tarpaulin configuration.
+#
+# `[report]` is the default profile invoked by a bare `cargo tarpaulin`.
+# CI and the Makefile call `cargo tarpaulin` with no flags, so all knobs
+# live here.
+#
+# See CONTRIBUTING.md "Coverage exclusions" for the invariants this file
+# preserves.
+
+[report]
+engine = "llvm"
+workspace = true
+timeout = "180s"
+fail-under = 90.0
+out = ["Xml", "Html"]
+output-dir = "target/tarpaulin"
+skip-clean = true
+exclude-files = [
+    "envoy-acme/src/lib.rs",
+    "envoy-acme/src/acme/account_test_server.rs",
+    "envoy-dynamic-modules-test-stubs/src/lib.rs",
+]

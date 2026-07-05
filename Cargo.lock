@@ -296,6 +296,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
+name = "envoy-dynamic-modules-test-stubs"
+version = "0.1.0"
+dependencies = [
+ "envoy-proxy-dynamic-modules-rust-sdk",
+]
+
+[[package]]
 name = "envoy-proxy-dynamic-modules-rust-sdk"
 version = "0.1.0"
 source = "git+https://github.com/envoyproxy/envoy?rev=f1dd21b16c244bda00edfb5ffce577e12d0d2ec2#f1dd21b16c244bda00edfb5ffce577e12d0d2ec2"
@@ -310,6 +317,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
+ "envoy-dynamic-modules-test-stubs",
  "envoy-proxy-dynamic-modules-rust-sdk",
  "http-body-util",
  "hyper",

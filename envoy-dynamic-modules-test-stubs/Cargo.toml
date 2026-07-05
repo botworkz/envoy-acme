@@ -1,0 +1,11 @@
+[package]
+name = "envoy-dynamic-modules-test-stubs"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "No-op stubs for envoy-proxy-dynamic-modules-rust-sdk callback symbols, for downstream test/coverage builds"
+
+[dependencies]
+envoy-proxy-dynamic-modules-rust-sdk = { workspace = true }
