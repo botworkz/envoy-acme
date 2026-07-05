@@ -309,8 +309,10 @@ impl AcmeStateMachine {
         if self.backoff.is_blocked(now_unix) {
             let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
             debug!(
-                domain,
-                next_retry_at, "rate-limit backoff active, skipping issuance"
+                domain = %domain,
+                reason = "rate-limit backoff active",
+                next_retry_at,
+                "skipping issuance"
             );
             if emit_heartbeat {
                 self.emit_heartbeat(now_unix, true);
@@ -355,8 +357,9 @@ impl AcmeStateMachine {
                     };
                     metrics::record_issuance_failure(domain, elapsed);
                     error!(
-                        domain,
-                        reason, "issued bundle failed validation; treating as issuance failure"
+                        domain = %domain,
+                        reason = %reason,
+                        "issued bundle failed validation; treating as issuance failure"
                     );
                     metrics::set_consecutive_failures(domain, self.backoff.consecutive_failures);
                     if emit_heartbeat {
@@ -376,7 +379,9 @@ impl AcmeStateMachine {
                         }
                     }
                     // Defensive: cert just passed validate_bundle so this parse should not fail.
-                    Err(e) => error!(%e, "unable to parse not_after from issued certificate"),
+                    Err(e) => {
+                        error!(error = %e, "unable to parse not_after from issued certificate")
+                    }
                 }
                 self.last_renewal_at_unix = u64::try_from(now_unix).ok();
 
@@ -403,7 +408,8 @@ impl AcmeStateMachine {
                         persist_backoff(&self.config.state_dir, &self.backoff).await?;
                         let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
                         info!(
-                            domain,
+                            domain = %domain,
+                            reason = "rate-limited by ACME server",
                             next_retry_at,
                             consecutive_failures = self.backoff.consecutive_failures,
                             "rate-limited by ACME server, backing off"
@@ -416,8 +422,9 @@ impl AcmeStateMachine {
                     backoff::ErrorClass::Permanent => {
                         metrics::record_issuance_permanent(domain, elapsed);
                         error!(
-                            domain,
-                            problem_type, %e,
+                            domain = %domain,
+                            reason = %problem_type,
+                            error = %e,
                             "permanent ACME error (bug-class): will retry but operator should investigate"
                         );
                         metrics::set_account_state(domain, 0);
@@ -429,8 +436,9 @@ impl AcmeStateMachine {
                             RECOVERY_REQUIRED_LOG_INTERVAL,
                         ) {
                             error!(
-                                domain,
-                                problem_type, %e,
+                                domain = %domain,
+                                reason = %problem_type,
+                                error = %e,
                                 "ACME account recovery required: operator action needed \
                                  (e.g. delete account.json and re-register, or check domain \
                                  authorisation); this message is rate-limited to once per 60 s"
@@ -454,7 +462,8 @@ impl AcmeStateMachine {
                 metrics::record_issuance_failure(domain, elapsed);
                 metrics::set_consecutive_failures(domain, self.backoff.consecutive_failures);
                 warn!(
-                    domain,
+                    domain = %domain,
+                    reason = "issuance timeout exceeded",
                     timeout_seconds = self.config.issuance_timeout_seconds,
                     "issuance exceeded timeout; will retry next tick"
                 );
@@ -501,7 +510,7 @@ impl AcmeStateMachine {
             info!(
                 domain = %domain,
                 state = "heartbeat",
-                cert_not_after_unix = ?cert_not_after_unix,
+                not_after_unix = ?cert_not_after_unix,
                 last_renewal_at_unix = ?self.last_renewal_at_unix,
                 next_attempt_at_unix = ?next_attempt_at_unix,
                 consecutive_failures = self.backoff.consecutive_failures,
@@ -633,7 +642,7 @@ impl AcmeStateMachine {
         Ok(())
     }
 
-    fn publish(&self, marker: &str, bundle: &CertBundle) -> Result<(), AcmeError> {
+    fn publish(&self, event: &str, bundle: &CertBundle) -> Result<(), AcmeError> {
         let domain = self
             .config
             .domains
@@ -641,7 +650,7 @@ impl AcmeStateMachine {
             .map(std::string::String::as_str)
             .unwrap_or("default");
         self.sink.publish(domain, bundle)?;
-        info!(domain, marker, "published certificate bundle to sink");
+        info!(domain = %domain, event, "published certificate bundle to sink");
         Ok(())
     }
 
@@ -2205,7 +2214,7 @@ mod tests {
         assert!(logs_contain("domain=a.example.test"));
         assert!(logs_contain("state=\"heartbeat\""));
         assert!(logs_contain("consecutive_failures=0"));
-        assert!(logs_contain("cert_not_after_unix=Some("));
+        assert!(logs_contain("not_after_unix=Some("));
     }
 
     #[traced_test]

@@ -93,9 +93,7 @@ impl RuntimeBridge {
                     // contractually allowed to return Err but in practice only does so under
                     // fault-injection scenarios that cannot be reproduced from a unit test.
                     // The integration job exercises the happy path; this Err arm is defensive.
-                    envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!(
-                        "envoy-acme: failed to create tokio runtime: {e}"
-                    );
+                    tracing::error!(error = %e, "envoy-acme: failed to create tokio runtime");
                     // `runtime_alive` was never set to true; nothing to clear.
                     return;
                 }
@@ -119,21 +117,21 @@ impl RuntimeBridge {
                         match command {
                             Command::Start | Command::Tick => {
                                 if let Err(e) = sm.tick().await {
-                                    envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!(
-                                        "envoy-acme: state-machine command failed: {e}"
+                                    tracing::error!(
+                                        error = %e,
+                                        "envoy-acme: state-machine command failed"
                                     );
                                 }
                                 // After each tick attempt (success or failure),
                                 // read and reset the coalesced-drop counter so
-                                // `dropped_since_last_run` in the next coalescing
-                                // log reflects only drops since this run.
+                                // `dropped_ticks` in the next coalescing log
+                                // reflects only drops since this run.
                                 let dropped =
                                     dropped_tick_count_thread.swap(0, Ordering::Relaxed);
                                 if dropped > 0 {
                                     tracing::debug!(
-                                        dropped_since_last_run = dropped,
-                                        "envoy-acme: {} tick(s) coalesced while previous run was in flight",
-                                        dropped
+                                        dropped_ticks = dropped,
+                                        "envoy-acme: tick(s) coalesced while previous run was in flight"
                                     );
                                 }
                             }
@@ -156,9 +154,7 @@ impl RuntimeBridge {
                 // exercised by `runtime_alive_false_after_panic` which asserts the visible
                 // effect (`!is_alive()` after panic_for_test), but the log line itself is
                 // not asserted in unit tests.
-                envoy_proxy_dynamic_modules_rust_sdk::envoy_log_error!(
-                    "envoy-acme: runtime thread panicked: {msg}"
-                );
+                tracing::error!(reason = %msg, "envoy-acme: runtime thread panicked");
             }
         });
 
@@ -191,7 +187,7 @@ impl RuntimeBridge {
                 // A tick is already in flight (or queued); coalesce this one.
                 let count = self.dropped_tick_count.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::debug!(
-                    dropped_since_last_run = count,
+                    dropped_ticks = count,
                     "envoy-acme: tick coalesced — previous tick still running"
                 );
                 Ok(())
@@ -405,7 +401,7 @@ mod tests {
     }
 
     /// When a `Tick` is coalesced, `tick()` emits a `debug!` log with the
-    /// field `dropped_since_last_run`.
+    /// field `dropped_ticks`.
     #[test]
     #[traced_test]
     fn tick_coalescing_emits_debug_log() {
@@ -434,7 +430,7 @@ mod tests {
         // the `tick()` call).
         assert!(logs_contain("tick coalesced"));
         // The structured field must reflect exactly one drop since the last run.
-        assert!(logs_contain("dropped_since_last_run=1"));
+        assert!(logs_contain("dropped_ticks=1"));
 
         runtime.shutdown().expect("shutdown should send");
         runtime.join_for_test();

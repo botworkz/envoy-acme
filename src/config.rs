@@ -149,6 +149,7 @@ impl TryFrom<RawAcmeConfig> for AcmeConfig {
                         .to_string());
                 }
                 tracing::warn!(
+                    reason = "uses plain HTTP",
                     directory_uri = %directory_uri,
                     "envoy-acme: directory_uri uses plain HTTP; credentials and nonces will \
                     traverse the network in cleartext",
