@@ -39,6 +39,9 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+extern crate envoy_dynamic_modules_test_stubs as _;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -81,10 +84,8 @@ pub trait EnvoySink: Send + Sync + 'static {
 }
 
 #[derive(Default)]
-#[cfg(not(test))]
 struct SdkEnvoySink;
 
-#[cfg(not(test))]
 impl EnvoySink for SdkEnvoySink {
     fn log(&self, level: EnvoyLogLevel, msg: &str) {
         match level {
@@ -112,7 +113,6 @@ impl EnvoySink for SdkEnvoySink {
 }
 
 #[allow(unsafe_code)]
-#[cfg(not(test))]
 fn envoy_log_enabled(level: EnvoyLogLevel) -> bool {
     // SAFETY: `envoy_dynamic_module_callback_log_enabled` is an Envoy-provided
     // host callback in production. Unit tests compile out the SDK-backed sink
