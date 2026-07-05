@@ -19,7 +19,6 @@ coverage:
 	cargo tarpaulin \
 		--workspace \
 		--exclude-files 'src/lib.rs' \
-		--exclude-files 'src/test_stubs.rs' \
 		--exclude-files 'src/acme/account_test_server.rs' \
 		--timeout 180 \
 		--fail-under 90 \
