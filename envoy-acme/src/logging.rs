@@ -1,7 +1,43 @@
-//! Tracing-to-Envoy logging bridge.
+//! Bridge `tracing` events into Envoy's logger for Rust dynamic modules.
 //!
-//! Application code logs via `tracing` macros. This layer forwards all events
-//! to Envoy's logger, preserving Envoy's runtime log-level gating.
+//! Application code emits via `tracing::*!` macros with structured fields.
+//! This crate provides an [`EnvoyBridgeLayer`] (a `tracing_subscriber::Layer`)
+//! that forwards each event to Envoy's logger through the dynamic-modules SDK
+//! `envoy_log_*!` macros, preserving Envoy's runtime log-level gating so
+//! suppressed events skip formatting entirely.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use tracing_subscriber::{prelude::*, EnvFilter};
+//! use envoy_dynmod_logger::EnvoyBridgeLayer;
+//!
+//! fn program_init() -> bool {
+//!     let filter = EnvFilter::try_from_default_env()
+//!         .unwrap_or_else(|_| EnvFilter::new("info"));
+//!     let _ = tracing_subscriber::registry()
+//!         .with(filter)
+//!         .with(EnvoyBridgeLayer::new())
+//!         .try_init();
+//!     true
+//! }
+//! ```
+//!
+//! # Design notes
+//!
+//! - `EnvoyBridgeLayer::enabled` calls into the SDK's
+//!   `envoy_dynamic_module_callback_log_enabled` FFI so events at levels
+//!   Envoy has disabled skip formatting entirely.
+//! - Event message plus event fields plus span-scope fields (outer → inner)
+//!   are flattened into a single string of the form
+//!   `"message key1=value1 key2=value2"` and passed to the sink.
+//! - The [`EnvoySink`] trait is public so downstream consumers can substitute
+//!   an in-memory sink in tests, or wrap the SDK sink with extra behaviour.
+//!   [`EnvoyBridgeLayer::new`] uses the SDK-backed sink;
+//!   [`EnvoyBridgeLayer::new_with_sink`] accepts a custom implementation.
+
+#![deny(missing_docs)]
+#![deny(unsafe_code)]
 
 use std::fmt;
 use std::sync::Arc;
@@ -12,10 +48,35 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::{LookupSpan, SpanRef};
 
-type EnvoyLogLevel = abi::envoy_dynamic_module_type_log_level;
+/// The Envoy log-level type, re-exported from the SDK for downstream use.
+///
+/// This is the SDK's `envoy_dynamic_module_type_log_level` enum, re-exported
+/// here so consumers of [`EnvoySink`] do not need to depend on
+/// `envoy-proxy-dynamic-modules-rust-sdk` directly.
+pub use envoy_proxy_dynamic_modules_rust_sdk::abi::envoy_dynamic_module_type_log_level as EnvoyLogLevel;
 
-trait EnvoySink: Send + Sync + 'static {
+/// A destination for events emitted by [`EnvoyBridgeLayer`].
+///
+/// The production implementation forwards each `log` call to the SDK's
+/// `envoy_log_*!` macros and consults
+/// `envoy_dynamic_module_callback_log_enabled` in `enabled`. Tests can
+/// substitute an in-memory implementation via
+/// [`EnvoyBridgeLayer::new_with_sink`].
+pub trait EnvoySink: Send + Sync + 'static {
+    /// Forward a fully-formatted log message to the sink at the given level.
+    ///
+    /// `msg` is the final flattened string: event message followed by
+    /// `key=value` pairs for all event fields and enclosing span fields.
+    /// This method is only called when `enabled` returned `true` for the
+    /// same level.
     fn log(&self, level: EnvoyLogLevel, msg: &str);
+
+    /// Return `true` if events at `level` should be formatted and forwarded.
+    ///
+    /// Called once per event, before any field formatting. When `false` is
+    /// returned the entire event, including all field visitors, is skipped.
+    /// The production implementation delegates to
+    /// `envoy_dynamic_module_callback_log_enabled`.
     fn enabled(&self, level: EnvoyLogLevel) -> bool;
 }
 
@@ -126,28 +187,37 @@ fn append_fields(msg: &mut String, fields: &[(String, String)]) {
 }
 
 /// A `tracing_subscriber::Layer` that forwards tracing events to Envoy's logger.
+///
+/// Construct via [`EnvoyBridgeLayer::new`] to use the production SDK-backed sink,
+/// or via [`EnvoyBridgeLayer::new_with_sink`] to supply a custom [`EnvoySink`]
+/// (e.g. an in-memory sink for tests).
 #[derive(Clone)]
-pub(crate) struct EnvoyBridgeLayer {
+pub struct EnvoyBridgeLayer {
     sink: Arc<dyn EnvoySink>,
 }
 
 impl EnvoyBridgeLayer {
     /// Creates a new bridge using Envoy SDK logging callbacks as the sink.
-    #[cfg(not(test))]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             sink: Arc::new(SdkEnvoySink),
         }
     }
 
-    #[cfg(test)]
-    fn new_with_sink<S>(sink: S) -> Self
-    where
-        S: EnvoySink,
-    {
+    /// Creates a new bridge using the supplied custom [`EnvoySink`].
+    ///
+    /// Use this constructor to substitute an in-memory sink in tests or to
+    /// wrap the SDK sink with additional behaviour.
+    pub fn new_with_sink<S: EnvoySink>(sink: S) -> Self {
         Self {
             sink: Arc::new(sink),
         }
+    }
+}
+
+impl Default for EnvoyBridgeLayer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

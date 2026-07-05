@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 async-trait = "0.1"
 # Envoy v1.38.x SDK path (dynamic modules Rust SDK is consumed from Envoy repo tags).
 envoy-proxy-dynamic-modules-rust-sdk = { workspace = true }
+envoy-dynmod-logger = { path = "../envoy-dynmod-logger" }
 instant-acme = "0.7"
 rcgen = "0.13"
 serde = { version = "1", features = ["derive"] }
@@ -21,9 +22,9 @@ serde_yaml = "0.9"
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-parking_lot = "0.12"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
 x509-parser = "0.16"
 time = "0.3"
 base64 = "0.22"

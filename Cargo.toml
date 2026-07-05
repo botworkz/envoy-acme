@@ -1,5 +1,5 @@
 [workspace]
-members = ["envoy-acme", "envoy-dynamic-modules-test-stubs"]
+members = ["envoy-acme", "envoy-dynamic-modules-test-stubs", "envoy-dynmod-logger"]
 resolver = "2"
 
 [workspace.package]
@@ -10,3 +10,6 @@ repository = "https://github.com/botworkz/envoy-acme"
 
 [workspace.dependencies]
 envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", rev = "f1dd21b16c244bda00edfb5ffce577e12d0d2ec2", package = "envoy-proxy-dynamic-modules-rust-sdk" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+parking_lot = "0.12"

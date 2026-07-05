@@ -4,19 +4,16 @@ fmt:
 cargo fmt --all
 
 clippy:
-cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 build:
-cargo build --release --target=x86_64-unknown-linux-gnu -p envoy_acme
+	cargo build --release --target=x86_64-unknown-linux-gnu -p envoy_acme
 
 test:
-cargo test --workspace
+	cargo test --workspace
 
 coverage:
-# Configuration lives in tarpaulin.toml (canonical `[report]`
-# profile); see CONTRIBUTING.md "Coverage exclusions" for the
-# exclusion policy.
-cargo tarpaulin
+	cargo tarpaulin
 
 check: fmt clippy test
 

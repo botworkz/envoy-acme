@@ -11,7 +11,7 @@ cargo test --workspace
 ## Logging
 
 - Use `tracing::*!` macros (`trace!`, `debug!`, `info!`, `warn!`, `error!`) with structured fields.
-- **Never** call `envoy_log_*!` directly — the bridge layer in `src/logging.rs` handles that.
+- **Never** call `envoy_log_*!` directly — the bridge layer in `envoy-dynmod-logger` handles that.
 - **Never** use `println!`, `eprintln!`, `print!`, `eprint!`, or `dbg!`. These bypass Envoy's logger and will fail review.
 - Dynamic content belongs in fields (`error = %e`, `domain = %d`), not string interpolation. Use the field vocabulary in [`docs/operator/logging.md`](docs/operator/logging.md).
 
