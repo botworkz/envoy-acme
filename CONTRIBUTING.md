@@ -4,8 +4,8 @@
 
 ```bash
 cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Logging
@@ -35,8 +35,8 @@ tests land.
 
 ## Coverage exclusions
 
-`make coverage` and the CI `coverage` job pass `--exclude-files 'src/lib.rs'`
-to `cargo tarpaulin`. This is the only exclusion currently in force.
+`make coverage` and the CI `coverage` job use `tarpaulin.toml` which excludes
+`envoy-acme/src/lib.rs` from coverage measurement.
 
 **Policy.** Files may only be excluded from coverage measurement if they
 are genuinely untestable by unit tests — typically because they consist
@@ -56,17 +56,24 @@ without satisfying the criteria above is a regression of test discipline.
 
 **Current exclusions:**
 
-- `src/lib.rs` — `#[no_mangle] extern "C"` entry points that satisfy the
+- `envoy-acme/src/lib.rs` — `#[no_mangle] extern "C"` entry points that satisfy the
   Envoy dynamic-modules ABI. They unpack `*mut c_void` pointers from
   Envoy's loader and cannot be invoked from a Rust test. They are covered
   by the `integration` CI job, which loads the built `.so` into Envoy and
   runs end-to-end ACME issuance against Pebble.
 
-- `src/acme/account_test_server.rs` — in-process TLS mock ACME server used
-  as a test fixture by `src/acme/account.rs` tests. This is test
+- `envoy-acme/src/acme/account_test_server.rs` — in-process TLS mock ACME server used
+  as a test fixture by `envoy-acme/src/acme/account.rs` tests. This is test
   infrastructure (the thing tests use, not the thing tests assert against),
   so it is not itself unit-testable in the usual sense. Bugs in this file
   surface as failures in the tests that consume it.
+
+- `envoy-dynamic-modules-test-stubs/src/lib.rs` — no-op `#[no_mangle] extern "C"`
+  implementations of every `envoy_dynamic_module_callback_*` symbol declared
+  by the SDK. These exist solely to satisfy the linker when `cargo tarpaulin`
+  forces full-linking of the SDK archive. There is no runtime logic to test;
+  every function body is a no-op. They are pulled in as a `dev-dependency` of
+  `envoy-acme` so they never appear in the production `.so`.
 
 ## End-to-end stack
 
