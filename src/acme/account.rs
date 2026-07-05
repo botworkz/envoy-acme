@@ -83,7 +83,10 @@ fn filter_tokenless_challenges(body: Bytes) -> Bytes {
     match serde_json::to_vec(&value) {
         Ok(filtered) => Bytes::from(filtered),
         Err(e) => {
-            tracing::debug!("filter_tokenless_challenges: re-serialization failed: {e}");
+            tracing::debug!(
+                error = %e,
+                "filter_tokenless_challenges: re-serialization failed"
+            );
             body
         }
     }
