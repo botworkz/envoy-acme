@@ -67,8 +67,6 @@ jobs:
       if: steps.tarpaulin_install.outcome != 'success'
       run: cargo install cargo-tarpaulin --locked
     - name: Run unit test coverage
-      # Configuration lives in tarpaulin.toml; see CONTRIBUTING.md
-      # "Coverage exclusions" for the exclusion policy.
       run: cargo tarpaulin
     - name: Upload coverage report
       uses: actions/upload-artifact@v4
