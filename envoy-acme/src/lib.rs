@@ -24,7 +24,6 @@ mod challenge_store;
 mod config;
 mod errors;
 mod http_filter;
-mod logging;
 mod metrics;
 mod runtime;
 mod state_lock;
@@ -45,7 +44,7 @@ fn program_init() -> bool {
 
     let _ = tracing_subscriber::registry()
         .with(filter)
-        .with(crate::logging::EnvoyBridgeLayer::new())
+        .with(envoy_dynmod_logger::EnvoyBridgeLayer::new())
         .try_init();
 
     // rustls 0.23 requires a process-wide CryptoProvider to be installed

@@ -4,13 +4,13 @@ fmt:
 	cargo fmt --all
 
 clippy:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 build:
-	cargo build --release --target=x86_64-unknown-linux-gnu
+	cargo build --release --target=x86_64-unknown-linux-gnu -p envoy_acme
 
 test:
-	cargo test
+	cargo test --workspace
 
 coverage:
 	# --exclude-files: see CONTRIBUTING.md "Coverage exclusions" — reserved
@@ -18,9 +18,9 @@ coverage:
 	# entry points in src/lib.rs).
 	cargo tarpaulin \
 		--workspace \
-		--exclude-files 'src/lib.rs' \
-		--exclude-files 'src/test_stubs.rs' \
-		--exclude-files 'src/acme/account_test_server.rs' \
+		--exclude-files 'envoy-acme/src/lib.rs' \
+		--exclude-files 'envoy-acme/src/test_stubs.rs' \
+		--exclude-files 'envoy-acme/src/acme/account_test_server.rs' \
 		--timeout 180 \
 		--fail-under 90 \
 		--out Html \

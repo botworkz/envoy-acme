@@ -11,7 +11,7 @@ cargo test
 ## Logging
 
 - Use `tracing::*!` macros (`trace!`, `debug!`, `info!`, `warn!`, `error!`) with structured fields.
-- **Never** call `envoy_log_*!` directly — the bridge layer in `src/logging.rs` handles that.
+- **Never** call `envoy_log_*!` directly — the bridge layer in `envoy-dynmod-logger` handles that.
 - **Never** use `println!`, `eprintln!`, `print!`, `eprint!`, or `dbg!`. These bypass Envoy's logger and will fail review.
 - Dynamic content belongs in fields (`error = %e`, `domain = %d`), not string interpolation. Use the field vocabulary in [`docs/operator/logging.md`](docs/operator/logging.md).
 
@@ -35,8 +35,8 @@ tests land.
 
 ## Coverage exclusions
 
-`make coverage` and the CI `coverage` job pass `--exclude-files 'src/lib.rs'`
-to `cargo tarpaulin`. This is the only exclusion currently in force.
+`make coverage` and the CI `coverage` job pass `--exclude-files 'envoy-acme/src/lib.rs'`
+to `cargo tarpaulin`. This is the only exclusion currently in force for `envoy-acme`.
 
 **Policy.** Files may only be excluded from coverage measurement if they
 are genuinely untestable by unit tests — typically because they consist
@@ -56,19 +56,19 @@ without satisfying the criteria above is a regression of test discipline.
 
 **Current exclusions:**
 
-- `src/lib.rs` — `#[no_mangle] extern "C"` entry points that satisfy the
+- `envoy-acme/src/lib.rs` — `#[no_mangle] extern "C"` entry points that satisfy the
   Envoy dynamic-modules ABI. They unpack `*mut c_void` pointers from
   Envoy's loader and cannot be invoked from a Rust test. They are covered
   by the `integration` CI job, which loads the built `.so` into Envoy and
   runs end-to-end ACME issuance against Pebble.
 
-- `src/test_stubs.rs` — stub implementations of Envoy SDK callback symbols
+- `envoy-acme/src/test_stubs.rs` — stub implementations of Envoy SDK callback symbols
   required to make the test binary link under `cargo tarpaulin`. The SDK's
   `Drop` impls call `envoy_dynamic_module_callback_*` symbols provided by
   Envoy's loader at `dlopen` time; without these stubs the linker fails.
   The stubs contain no logic and cannot be meaningfully unit-tested.
 
-- `src/acme/account_test_server.rs` — in-process TLS mock ACME server used
+- `envoy-acme/src/acme/account_test_server.rs` — in-process TLS mock ACME server used
   as a test fixture by `src/acme/account.rs` tests. This is test
   infrastructure (the thing tests use, not the thing tests assert against),
   so it is not itself unit-testable in the usual sense. Bugs in this file

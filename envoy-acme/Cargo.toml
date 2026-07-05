@@ -1,0 +1,49 @@
+[package]
+name = "envoy_acme"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Envoy ACME dynamic module prototype"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+async-trait = "0.1"
+envoy-proxy-dynamic-modules-rust-sdk = { workspace = true }
+envoy-dynmod-logger = { path = "../envoy-dynmod-logger" }
+instant-acme = "0.7"
+rcgen = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+x509-parser = "0.16"
+time = "0.3"
+base64 = "0.22"
+rand = "0.8"
+rustix = { version = "0.38", features = ["fs"] }
+scopeguard = "1.2"
+tempfile = "3"
+# Custom HTTPS client for user-supplied CA cert (e.g. Pebble in integration tests).
+hyper = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls = "0.23"
+rustls-pemfile = "2"
+http-body-util = "0.1"
+sha2 = "0.10"
+idna = "1.1.0"
+
+[dev-dependencies]
+mockall = "0.13"
+tracing-test = "0.2"
+tokio-rustls = "0.26"
+hyper-util = { version = "0.1", features = ["server-auto", "http1", "tokio"] }
+tokio = { version = "1", features = ["net"] }
