@@ -1,15 +1,10 @@
 # cargo-tarpaulin configuration.
 #
-# The `[report]` section is the default profile invoked by a bare
-# `cargo tarpaulin` (equivalent to `cargo tarpaulin --profile report`).
-# CI and the Makefile invoke `cargo tarpaulin` with no flags so all
-# behaviour lives here.
+# `[report]` is the default profile invoked by a bare `cargo tarpaulin`.
+# CI and the Makefile call `cargo tarpaulin` with no flags, so all knobs
+# live here.
 #
-# engine = "llvm" is load-bearing: the default ptrace engine passes
-# `-C link-dead-code` to the compiler and prevents DCE of the SDK's
-# unreached `Drop` glue, which then demands FFI callback symbols that
-# only exist when Envoy loads the .so at runtime. See
-# CONTRIBUTING.md "Coverage exclusions" for the invariants this file
+# See CONTRIBUTING.md "Coverage exclusions" for the invariants this file
 # preserves.
 
 [report]
@@ -21,6 +16,7 @@ out = ["Xml", "Html"]
 output-dir = "target/tarpaulin"
 skip-clean = true
 exclude-files = [
-    "src/lib.rs",
-    "src/acme/account_test_server.rs",
+    "envoy-acme/src/lib.rs",
+    "envoy-acme/src/acme/account_test_server.rs",
+    "envoy-dynamic-modules-test-stubs/src/lib.rs",
 ]

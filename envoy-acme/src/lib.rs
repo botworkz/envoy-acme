@@ -16,6 +16,10 @@
 // the lint cannot be suppressed per-invocation because #[allow] on a macro call is
 // ignored for code generated inside the macro.
 #![allow(unpredictable_function_pointer_comparisons)]
+
+#[cfg(test)]
+extern crate envoy_dynamic_modules_test_stubs as _;
+
 mod acme;
 mod atomic_write;
 mod bootstrap;
