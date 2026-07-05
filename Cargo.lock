@@ -307,6 +307,7 @@ dependencies = [
 name = "envoy-dynmod-logger"
 version = "0.1.0"
 dependencies = [
+ "envoy-dynamic-modules-test-stubs",
  "envoy-proxy-dynamic-modules-rust-sdk",
  "parking_lot",
  "tracing",

@@ -14,3 +14,4 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 parking_lot = { workspace = true }
+envoy-dynamic-modules-test-stubs = { path = "../envoy-dynamic-modules-test-stubs" }
