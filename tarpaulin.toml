@@ -13,7 +13,7 @@
 # preserves.
 
 [report]
-engine = "llvm"
+engine = "Llvm"
 workspace = true
 timeout = "180s"
 fail-under = 90.0
