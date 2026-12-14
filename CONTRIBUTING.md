@@ -83,6 +83,13 @@ make logs
 make down
 ```
 
+`make integration` runs the same stack on its own ports, checks that a certificate
+is issued and served, and takes it down again. To test another Envoy version:
+
+```bash
+ENVOY_IMAGE=envoyproxy/envoy:v1.40.2 make integration
+```
+
 The local stack requires `config/pebble-certs/pebble.minica.pem` to be present.
 This file is vendored in the repository — no download step is needed.
 

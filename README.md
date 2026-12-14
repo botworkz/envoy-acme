@@ -3,7 +3,7 @@
 Envoy dynamic module that issues and renews TLS certificates via ACME (HTTP-01),
 publishes them to Envoy via filesystem SDS, and serves HTTP-01 challenges in-process.
 
-Built against the Envoy `v1.38.0` SDK.
+Built against the Envoy `v1.38.0` SDK. Also tested on Envoy `v1.40.2`.
 
 ## Scope
 

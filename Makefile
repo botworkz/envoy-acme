@@ -1,4 +1,4 @@
-.PHONY: fmt clippy build test coverage check up down logs
+.PHONY: fmt clippy build test coverage check integration up down logs
 
 fmt:
 	cargo fmt --all
@@ -16,6 +16,9 @@ coverage:
 	cargo tarpaulin
 
 check: fmt clippy test
+
+integration:
+	./test/integration.sh
 
 up:
 	docker compose up --build -d
