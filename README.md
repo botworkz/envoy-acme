@@ -9,7 +9,7 @@ Built against the Envoy `v1.38.0` SDK. Also tested on Envoy `v1.40.2`.
 
 - HTTP-01 challenges only.
 - Single-instance operation; no leader election.
-- `FilesystemSink` only (writes cert/key/SDS-secret files to a configured directory).
+- Writes certificates to files only: an Envoy SDS secret, and optionally PEM files for other servers.
 - x86_64 Linux.
 - ABI pinned to Envoy `v1.38.0` SDK.
 

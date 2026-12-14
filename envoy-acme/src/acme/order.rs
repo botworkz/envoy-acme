@@ -524,6 +524,7 @@ mod tests {
                 sink_type: "files".to_string(),
                 cert_dir: temp_dir.path().to_path_buf(),
                 layout: crate::config::Layout::PerDomain,
+                pem: None,
             },
             tick_seconds: 60,
             issuance_timeout_seconds: 120,

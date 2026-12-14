@@ -11,8 +11,7 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 
 use crate::acme::AcmeStateMachine;
-use crate::cert_sink::filesystem::FilesystemSink;
-use crate::cert_sink::CertSink;
+use crate::cert_sink::{self, CertSink};
 use crate::config::Config;
 use crate::errors::RuntimeError;
 
@@ -106,10 +105,7 @@ impl RuntimeBridge {
             // "runtime thread already stopped" with no clue to the cause.
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 runtime.block_on(async move {
-                    let sink: Box<dyn CertSink> = Box::new(FilesystemSink::new(
-                        config.acme.cert_sink.cert_dir.clone(),
-                        config.acme.cert_sink.layout,
-                    ));
+                    let sink = cert_sink::from_config(&config.acme.cert_sink);
 
                     let mut sm = make_sm(config.acme.clone(), sink);
 
@@ -271,6 +267,7 @@ mod tests {
                     sink_type: "filesystem".into(),
                     cert_dir,
                     layout: Layout::PerDomain,
+                    pem: None,
                 },
                 tick_seconds: 60,
                 issuance_timeout_seconds: 120,

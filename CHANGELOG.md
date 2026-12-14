@@ -30,6 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `cert_sink.pem`: also write the certificate and key as PEM files, for servers
+  other than Envoy.
 - `directory_profile` field (`staging`, `production`, `custom`) to select a
   known ACME directory by name (#16).
 - IDNA domain normalisation: Unicode (U-label) and Punycode (A-label) inputs

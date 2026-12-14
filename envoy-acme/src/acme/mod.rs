@@ -818,6 +818,7 @@ mod tests {
                 sink_type: "filesystem".into(),
                 cert_dir: state_dir.to_path_buf(),
                 layout: Layout::PerDomain,
+                pem: None,
             },
             tick_seconds: 60,
             issuance_timeout_seconds: 300,
