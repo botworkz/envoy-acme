@@ -98,6 +98,10 @@ for name in "${NAMES[@]}"; do
 done
 
 pem=/var/lib/envoy-acme/pem/${NAMES[0]}
+# Envoy serves a certificate as soon as its own file is there. The PEM files are
+# written after that, and then the log says that it is published, with the name last
+# before the event.
+retry 30 logged "=${NAMES[0]} event="
 in_envoy cat "${pem}/current/fullchain.pem" > "${TMP}/fullchain.pem"
 served "${NAMES[0]}" | cmp - <(openssl x509 -in "${TMP}/fullchain.pem")
 cmp <(openssl x509 -in "${TMP}/fullchain.pem" -noout -pubkey) <(in_envoy cat "${pem}/current/privkey.pem" | openssl pkey -pubout)

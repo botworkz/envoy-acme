@@ -33,12 +33,18 @@ pub(crate) struct CannedResponse {
 /// Maps `(method, path)` → [`CannedResponse`]. Constructed by each test.
 pub(crate) struct ResponseTable {
     entries: HashMap<(String, String), CannedResponse>,
+    /// What is answered in place of `entries`, after the first request.
+    later: HashMap<(String, String), CannedResponse>,
+    /// Called at each request, before it is answered.
+    hooks: HashMap<(String, String), Box<dyn Fn() + Send + Sync>>,
 }
 
 impl ResponseTable {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            later: HashMap::new(),
+            hooks: HashMap::new(),
         }
     }
 
@@ -103,6 +109,20 @@ impl ResponseTable {
     pub fn with(mut self, method: &str, path: &str, response: CannedResponse) -> Self {
         self.entries
             .insert((method.to_uppercase(), path.to_owned()), response);
+        self
+    }
+
+    /// The response at `(method, path)` from the second request on.
+    pub fn with_later(mut self, method: &str, path: &str, response: CannedResponse) -> Self {
+        self.later
+            .insert((method.to_uppercase(), path.to_owned()), response);
+        self
+    }
+
+    /// Call `hook` at each request for `(method, path)`, before it is answered.
+    pub fn on(mut self, method: &str, path: &str, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hooks
+            .insert((method.to_uppercase(), path.to_owned()), Box::new(hook));
         self
     }
 }
@@ -249,9 +269,18 @@ async fn handle_request(
     let method = req.method().as_str().to_uppercase();
     let path = req.uri().path().to_owned();
 
-    requests.lock().push((method.clone(), path.clone()));
+    let key = (method.clone(), path);
+    let asked = {
+        let mut requests = requests.lock();
+        requests.push(key.clone());
+        requests.iter().filter(|r| **r == key).count()
+    };
+    if let Some(hook) = table.hooks.get(&key) {
+        hook();
+    }
+    let later = table.later.get(&key).filter(|_| asked > 1);
 
-    match table.entries.get(&(method.clone(), path)) {
+    match later.or_else(|| table.entries.get(&key)) {
         Some(canned) => {
             let mut builder = Response::builder().status(canned.status);
             for (k, v) in &canned.headers {

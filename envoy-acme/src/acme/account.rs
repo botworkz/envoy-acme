@@ -3,102 +3,80 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{header, Request};
+use hyper_rustls::builderstates::WantsSchemes;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
-use instant_acme::{Account, AccountCredentials, BytesBody, BytesResponse, HttpClient, NewAccount};
+use instant_acme::{
+    Account, AccountBuilder, AccountCredentials, BodyWrapper, BytesResponse, HttpClient, NewAccount,
+};
 use rustls::{ClientConfig, RootCertStore};
 
 use crate::errors::AcmeError;
 
-/// Wrapper that injects a `User-Agent` header into every request before
-/// delegating to an inner [`HttpClient`], and strips any ACME challenge
-/// entries that lack a `token` field so that instant-acme's deserializer
-/// can handle them.
+/// Wrapper that sets our `User-Agent` header on every request before
+/// delegating to an inner [`HttpClient`].
 ///
 /// RFC 8555 §6.1 requires clients to supply a `User-Agent` on all requests.
-/// Pebble enforces this and returns a problem document (with no `newNonce`
-/// field) when the header is absent; instant-acme 0.7 does not set one.
-///
-/// Additionally, Pebble ≥ 2.7 offers a `dns-persist-01` challenge type
-/// whose `token` field is intentionally empty.  Go's `json:",omitempty"`
-/// tag causes the field to be omitted entirely from the wire, but
-/// instant-acme 0.7 models `token` as a non-optional `String`.  We
-/// pre-filter every response body, removing challenge objects that carry
-/// no `token` key, before the bytes reach instant-acme's deserializer.
+/// instant-acme sets its own, which this replaces.  Every request to the CA
+/// goes through this.
 struct WithUserAgent(Box<dyn HttpClient>);
 
 impl HttpClient for WithUserAgent {
     fn request(
         &self,
-        mut req: Request<Full<Bytes>>,
+        mut req: Request<BodyWrapper<Bytes>>,
     ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
-        req.headers_mut()
-            .entry(header::USER_AGENT)
-            .or_insert_with(|| {
-                header::HeaderValue::from_static(concat!("envoy-acme/", env!("CARGO_PKG_VERSION")))
-            });
+        req.headers_mut().insert(
+            header::USER_AGENT,
+            header::HeaderValue::from_static(concat!("envoy-acme/", env!("CARGO_PKG_VERSION"))),
+        );
+        self.0.request(req)
+    }
+}
+
+/// Our HTTPS client, as instant-acme's. Its own isn't used, so that every request is made the
+/// same way, whichever roots are trusted.
+struct Https(HyperClient<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>>);
+
+impl HttpClient for Https {
+    fn request(
+        &self,
+        req: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
         let fut = self.0.request(req);
         Box::pin(async move {
-            let BytesResponse { parts, mut body } = fut.await?;
-            let raw = body
-                .into_bytes()
-                .await
-                .map_err(instant_acme::Error::Other)?;
-            let filtered = filter_tokenless_challenges(raw);
-            Ok(BytesResponse {
-                parts,
-                body: Box::new(filtered) as Box<dyn BytesBody>,
-            })
+            match fut.await {
+                Ok(rsp) => Ok(BytesResponse::from(rsp)),
+                Err(e) => Err(instant_acme::Error::Other(Box::new(e))),
+            }
         })
     }
 }
 
-/// Remove any entry from the `challenges` array that has no `token` field.
-///
-/// Pebble ≥ 2.7 emits `dns-persist-01` challenges without a `token` key
-/// (the field is empty and Go's `omitempty` suppresses it).  instant-acme
-/// 0.7 deserialises `Challenge.token` as a non-optional `String`, so the
-/// whole authorisation document fails to parse.  By stripping token-less
-/// challenge objects here we satisfy instant-acme without hiding any real
-/// protocol error: we only ever use `http-01` challenges ourselves, and
-/// `dns-persist-01` is not a challenge type we can respond to anyway.
-///
-/// If the body is not valid JSON, or does not contain a `challenges` array,
-/// it is returned unchanged so that the caller produces an accurate error.
-fn filter_tokenless_challenges(body: Bytes) -> Bytes {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    let Some(chals) = value.get_mut("challenges").and_then(|c| c.as_array_mut()) else {
-        return body;
-    };
-    let before = chals.len();
-    chals.retain(|c| c.get("token").is_some());
-    if chals.len() == before {
-        return body;
-    }
-    match serde_json::to_vec(&value) {
-        Ok(filtered) => Bytes::from(filtered),
-        Err(e) => {
-            tracing::debug!(
-                error = %e,
-                "filter_tokenless_challenges: re-serialization failed"
-            );
-            body
-        }
-    }
+/// The client for a connector which has its roots: HTTPS only, and with our `User-Agent`.
+fn build_client(connector: HttpsConnectorBuilder<WantsSchemes>) -> Box<dyn HttpClient> {
+    let connector = connector.https_only().enable_http1().build();
+    let client = HyperClient::builder(TokioExecutor::new()).build(connector);
+    Box::new(WithUserAgent(Box::new(Https(client))))
+}
+
+/// Build an instant-acme [`HttpClient`] that trusts the system's native root
+/// certificates.  It is an error if there are none.
+fn build_system_client() -> Result<Box<dyn HttpClient>, AcmeError> {
+    // As an error of instant-acme's, which it was when this was its own client.
+    let connector = HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+    Ok(build_client(connector))
 }
 
 /// Build an instant-acme [`HttpClient`] that trusts `ca_path` as its sole root
 /// CA.  Used in environments (e.g. integration tests) where the ACME directory
 /// is served with a self-signed certificate.
-///
-/// When `ca_path` is `None` this returns `None` and callers should fall back to
-/// `Account::create` / `Account::from_credentials` which use the system's
-/// native root certificates.
 fn build_custom_client(ca_path: &Path) -> Result<Box<dyn HttpClient>, AcmeError> {
     let pem_bytes = std::fs::read(ca_path).map_err(|e| AcmeError::IoContext {
         op: "read",
@@ -118,16 +96,17 @@ fn build_custom_client(ca_path: &Path) -> Result<Box<dyn HttpClient>, AcmeError>
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls_config)
-        .https_only()
-        .enable_http1()
-        .build();
+    Ok(build_client(
+        HttpsConnectorBuilder::new().with_tls_config(tls_config),
+    ))
+}
 
-    let client: HyperClient<_, Full<Bytes>> =
-        HyperClient::builder(TokioExecutor::new()).build(connector);
-
-    Ok(Box::new(WithUserAgent(Box::new(client))))
+/// The same client whether or not there is a `ca_file`, but for the roots which it trusts.
+fn account_builder(ca_file: Option<&Path>) -> Result<AccountBuilder, AcmeError> {
+    Ok(Account::builder_with_http(match ca_file {
+        Some(ca_path) => build_custom_client(ca_path)?,
+        None => build_system_client()?,
+    }))
 }
 
 /// Load an existing ACME account from `path`, or create and persist a new one if the file is absent.
@@ -146,14 +125,9 @@ pub async fn load_or_create_account(
                 source: e,
             })?;
         let credentials: AccountCredentials = serde_json::from_slice(&data)?;
-        return if let Some(ca_path) = ca_file {
-            Ok(
-                Account::from_credentials_and_http(credentials, build_custom_client(ca_path)?)
-                    .await?,
-            )
-        } else {
-            Ok(Account::from_credentials(credentials).await?)
-        };
+        return Ok(account_builder(ca_file)?
+            .from_credentials(credentials)
+            .await?);
     }
 
     let new_account = NewAccount {
@@ -162,17 +136,9 @@ pub async fn load_or_create_account(
         only_return_existing: false,
     };
 
-    let (account, credentials) = if let Some(ca_path) = ca_file {
-        Account::create_with_http(
-            &new_account,
-            directory_uri,
-            None,
-            build_custom_client(ca_path)?,
-        )
-        .await?
-    } else {
-        Account::create(&new_account, directory_uri, None).await?
-    };
+    let (account, credentials) = account_builder(ca_file)?
+        .create(&new_account, directory_uri.to_owned(), None)
+        .await?;
 
     let bytes = serde_json::to_vec_pretty(&credentials)?;
     let path = path.to_path_buf();
@@ -192,7 +158,7 @@ pub async fn load_or_create_account(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use instant_acme::{Authorization, AuthorizationStatus, ChallengeType, Identifier};
+    use instant_acme::BytesBody;
     use std::sync::{Arc, Mutex};
 
     struct MockHttpClient {
@@ -203,7 +169,7 @@ mod tests {
     impl HttpClient for MockHttpClient {
         fn request(
             &self,
-            req: Request<Full<Bytes>>,
+            req: Request<BodyWrapper<Bytes>>,
         ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>>
         {
             *self.seen_user_agent.lock().expect("mutex lock") =
@@ -252,150 +218,27 @@ mod tests {
         assert!(result.is_ok(), "should build client from valid PEM");
     }
 
-    /// Verifies that filter_tokenless_challenges strips challenges that lack a
-    /// `token` field (e.g. Pebble ≥ 2.7's `dns-persist-01`) and that the
-    /// resulting JSON can be deserialised by instant-acme without error.
-    #[test]
-    fn filter_strips_tokenless_challenge_and_authz_parses() {
-        let raw = serde_json::json!({
-            "status": "pending",
-            "expires": "2099-01-01T00:00:00Z",
-            "identifier": {"type": "dns", "value": "example.test"},
-            "challenges": [
-                {
-                    "type": "http-01",
-                    "url": "https://localhost:14000/chalZ/abc",
-                    "token": "abc-token",
-                    "status": "pending"
-                },
-                {
-                    "type": "dns-01",
-                    "url": "https://localhost:14000/chalZ/def",
-                    "token": "def-token",
-                    "status": "pending"
-                },
-                {
-                    "type": "tls-alpn-01",
-                    "url": "https://localhost:14000/chalZ/ghi",
-                    "token": "ghi-token",
-                    "status": "pending"
-                },
-                {
-                    // dns-persist-01: Pebble emits token="" which Go's omitempty drops
-                    "type": "dns-persist-01",
-                    "url": "https://localhost:14000/chalZ/jkl",
-                    "status": "pending"
-                }
-            ]
-        });
-
-        let body = Bytes::from(serde_json::to_vec(&raw).unwrap());
-
-        assert!(
-            serde_json::from_slice::<Authorization>(&body).is_err(),
-            "should fail to parse before filtering"
-        );
-
-        let filtered = filter_tokenless_challenges(body);
-
-        let authz: Authorization =
-            serde_json::from_slice(&filtered).expect("should parse after filtering");
-
-        assert_eq!(authz.status, AuthorizationStatus::Pending);
-        assert_eq!(authz.identifier, Identifier::Dns("example.test".into()));
-        assert_eq!(authz.challenges.len(), 3);
-        assert!(authz
-            .challenges
-            .iter()
-            .any(|c| c.r#type == ChallengeType::Http01));
-        assert!(authz.challenges.iter().all(|c| !c.token.is_empty()));
-    }
-
-    #[test]
-    fn filter_leaves_non_authz_bodies_unchanged() {
-        let original = br#"{"status":"valid","newNonce":"https://example.com/nonce"}"#;
-        let body = Bytes::from_static(original);
-        let result = filter_tokenless_challenges(body);
-        assert_eq!(result.as_ref(), original);
-    }
-
-    /// If all challenges already have tokens, the body bytes must be returned
-    /// unchanged (same content, avoids unnecessary JSON round-trip overhead).
-    #[test]
-    fn filter_noop_when_all_challenges_have_tokens() {
-        let original = serde_json::json!({
-            "status": "pending",
-            "identifier": {"type": "dns", "value": "example.test"},
-            "challenges": [
-                {"type": "http-01", "url": "https://x/1", "token": "tok", "status": "pending"},
-                {"type": "dns-01",  "url": "https://x/2", "token": "tok", "status": "pending"}
-            ]
-        });
-        let bytes = Bytes::from(serde_json::to_vec(&original).unwrap());
-        let result = filter_tokenless_challenges(bytes.clone());
-        assert_eq!(result, bytes);
-    }
-
-    #[test]
-    fn filter_leaves_invalid_json_body_unchanged() {
-        let original = b"<<<not json>>>";
-        let body = Bytes::from_static(original);
-        let result = filter_tokenless_challenges(body);
-        assert_eq!(result.as_ref(), original);
-    }
-
     #[tokio::test]
-    async fn with_user_agent_sets_or_preserves_and_filters_response() {
-        let filtered_source = Bytes::from(
-            serde_json::json!({
-                "challenges": [
-                    {"type": "http-01", "token": "present"},
-                    {"type": "dns-persist-01"}
-                ]
-            })
-            .to_string(),
-        );
-        let seen = Arc::new(Mutex::new(None));
-        let client = WithUserAgent(Box::new(MockHttpClient {
-            seen_user_agent: Arc::clone(&seen),
-            body: filtered_source,
-        }));
-
-        let req = Request::builder()
-            .uri("https://example.invalid/acme")
-            .body(Full::new(Bytes::new()))
-            .expect("request");
-        let mut rsp = client.request(req).await.expect("request ok");
-        let body = rsp.body.into_bytes().await.expect("bytes");
-        let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(parsed["challenges"].as_array().expect("array").len(), 1);
-        assert_eq!(
-            seen.lock().expect("mutex lock").clone(),
-            Some(header::HeaderValue::from_static(concat!(
-                "envoy-acme/",
-                env!("CARGO_PKG_VERSION")
-            )))
-        );
-
-        let custom_ua = header::HeaderValue::from_static("custom-agent/1.0");
-        let seen_custom = Arc::new(Mutex::new(None));
-        let client_custom = WithUserAgent(Box::new(MockHttpClient {
-            seen_user_agent: Arc::clone(&seen_custom),
-            body: Bytes::from_static(b"{\"challenges\":[]}"),
-        }));
-        let req_custom = Request::builder()
-            .uri("https://example.invalid/acme")
-            .header(header::USER_AGENT, custom_ua.clone())
-            .body(Full::new(Bytes::new()))
-            .expect("request with ua");
-        let _ = client_custom
-            .request(req_custom)
-            .await
-            .expect("request with ua ok");
-        assert_eq!(
-            seen_custom.lock().expect("mutex lock").clone(),
-            Some(custom_ua)
-        );
+    async fn with_user_agent_sets_ours_in_place_of_any_other() {
+        let request = || Request::builder().uri("https://example.invalid/acme");
+        // instant-acme sends its own with every request.
+        for req in [request(), request().header(header::USER_AGENT, "other/1.0")] {
+            let seen = Arc::new(Mutex::new(None));
+            let client = WithUserAgent(Box::new(MockHttpClient {
+                seen_user_agent: Arc::clone(&seen),
+                body: Bytes::from_static(b"{}"),
+            }));
+            let req = req.body(BodyWrapper::default()).expect("request");
+            let mut rsp = client.request(req).await.expect("request ok");
+            assert_eq!(rsp.body.into_bytes().await.expect("bytes").as_ref(), b"{}");
+            assert_eq!(
+                seen.lock().expect("mutex lock").clone(),
+                Some(header::HeaderValue::from_static(concat!(
+                    "envoy-acme/",
+                    env!("CARGO_PKG_VERSION")
+                )))
+            );
+        }
     }
 
     #[test]

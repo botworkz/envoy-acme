@@ -56,6 +56,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Backoff with jitter on issuance failure (#14).
 - Atomic writes for all state files (#27, #38).
 
+### Fixed
+
+- An order no longer fails with `missing field 'token'` when the CA offers a
+  challenge which has no token, as Let's Encrypt does with `dns-persist-01`.
+  `instant-acme` is updated to 0.8.6 for this.
+- Requests to the CA carry the `User-Agent` `envoy-acme/<version>` without a
+  `directory_ca_file` too: they had none. They are now made over HTTP/1.1, as
+  they were with one.
+- The certificate request no longer has the common name `rcgen self signed
+  cert`, for which Let's Encrypt refused it: `Cannot issue for "rcgen self
+  signed cert"`. It has no subject, only the domains.
+
 ## [0.0.1] - 2026-06-29
 
 Initial implementation.
