@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Runs the module in Envoy against Pebble: a certificate for two names is
-# issued over HTTP-01, served, and written as PEM files.
+# issued over HTTP-01, served, and written as PEM files, after a first attempt
+# which is made to fail.
 #
 # ENVOY_IMAGE chooses the Envoy to test, such as envoyproxy/envoy:v1.40.2.
 # It has its own compose project and ports, so it can run beside `make up`. For
-# two runs at once, set COMPOSE_PROJECT_NAME and the ports below for one of them.
+# two runs at once, set COMPOSE_PROJECT_NAME, the ports and the addresses below for
+# one of them.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,6 +18,8 @@ export PEBBLE_MANAGEMENT_PORT=${PEBBLE_MANAGEMENT_PORT:-18057}
 export HTTP_PORT=${HTTP_PORT:-18058}
 export HTTPS_PORT=${HTTPS_PORT:-18059}
 export ADMIN_PORT=${ADMIN_PORT:-18060}
+export SUBNET=${SUBNET:-10.133.8.0/24}
+export ENVOY_ADDRESS=${ENVOY_ADDRESS:-10.133.8.10}
 
 NAMES=(a.example.test b.example.test)
 TMP=$(mktemp -d)
@@ -48,6 +52,14 @@ dns () {
     curl -sf -X POST "http://127.0.0.1:${CHALLTESTSRV_PORT}/$1" -d "$2" >/dev/null
 }
 
+in_envoy () {
+    docker compose exec -T envoy "$@"
+}
+
+logged () {
+    docker compose logs envoy 2>&1 | grep -F "$1" >/dev/null
+}
+
 # The certificate served for a name, as PEM.
 served () {
     openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" -servername "$1" </dev/null 2>/dev/null | openssl x509 2>/dev/null
@@ -58,13 +70,19 @@ issued () {
 }
 
 docker compose down -v --remove-orphans >/dev/null 2>&1 || true
-docker compose up --build -d
-docker compose exec -T envoy envoy --version
+docker compose build
+docker compose up -d challtestsrv
 
-address=$(docker inspect "$(docker compose ps -q envoy)" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-for name in "${NAMES[@]}"; do
-    retry 30 dns add-a "{\"host\": \"${name}\", \"addresses\": [\"${address}\"]}"
-done
+# The CA can't look up one of the names, at first.
+retry 30 dns set-servfail "{\"host\": \"${NAMES[1]}\"}"
+docker compose up -d
+in_envoy envoy --version
+retry 60 logged "validation failed: ${NAMES[1]}: "
+sleep 12
+[[ "$(docker compose logs envoy | grep -c "issuance failed, backing off")" -eq 1 ]]
+echo "ok: a failed validation says why, and is not retried at once"
+dns clear-servfail "{\"host\": \"${NAMES[1]}\"}"
+in_envoy rm /var/lib/envoy-acme/backoff.json
 
 retry 120 issued "${NAMES[0]}"
 echo "ok: issued"
@@ -80,10 +98,6 @@ for name in "${NAMES[@]}"; do
 done
 
 pem=/var/lib/envoy-acme/pem/${NAMES[0]}
-in_envoy () {
-    docker compose exec -T envoy "$@"
-}
-
 in_envoy cat "${pem}/current/fullchain.pem" > "${TMP}/fullchain.pem"
 served "${NAMES[0]}" | cmp - <(openssl x509 -in "${TMP}/fullchain.pem")
 cmp <(openssl x509 -in "${TMP}/fullchain.pem" -noout -pubkey) <(in_envoy cat "${pem}/current/privkey.pem" | openssl pkey -pubout)

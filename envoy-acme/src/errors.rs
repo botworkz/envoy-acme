@@ -45,6 +45,9 @@ pub enum AcmeError {
     Json(#[from] serde_json::Error),
     #[error("order failed: {0}")]
     OrderFailed(String),
+    /// The CA tried to validate a domain, and could not.
+    #[error("validation failed: {0}")]
+    ValidationFailed(String),
     #[error("sink error: {0}")]
     Sink(#[from] SinkError),
     #[error("missing http-01 challenge for domain: {0}")]

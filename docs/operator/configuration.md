@@ -85,6 +85,25 @@ See [CHANGELOG.md](../../CHANGELOG.md) for version-by-version changes, including
 
 - `domains`: list of hostnames for which TLS certificates should be issued. Accepts internationalised domain names (IDNs) in either Unicode (U-label, e.g. `münchen.example`) or Punycode (A-label, e.g. `xn--mnchen-3ya.example`) form. Inputs are normalised to A-label form per RFC 5890 / UTS#46 nontransitional, matching the CA/Browser Forum Baseline Requirements profile used by Let's Encrypt and other modern CAs. The normalised A-label is what appears in metrics, logs, and on-disk filenames (e.g. `xn--mnchen-3ya.example.cert.pem`).
 
+## Retries
+
+CAs limit how many attempts can fail: Let's Encrypt allows 5 failed validations
+of a name an hour. So if an attempt fails once the CA has been told to validate,
+for whatever reason, the next one is 15 minutes later, then 30, and so on, up to
+a day. If it fails earlier as the CA says that its limit was reached, the first
+wait is 1 minute. Other early errors, such as the CA not being reachable, are
+retried at the next tick.
+
+The log says why an attempt failed, with the CA's own reason, and
+`envoy_acme_next_retry_at_seconds` says when the next one is. The wait is saved
+in `state_dir` before the CA is told to validate, so restarting Envoy doesn't
+make it shorter, and no attempt is made if it can't be saved. It ends early if
+you change `domains` or the directory. If you fixed something else, delete
+`backoff.json` in `state_dir`, and the next tick tries again.
+
+A certificate which is still valid stays in use meanwhile, also if it lacks a name
+which was added to `domains`.
+
 ## HTTP filter config (`filter_config`)
 
 The `acme_http` HTTP filter requires a separate `filter_config` entry in the

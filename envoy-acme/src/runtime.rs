@@ -298,6 +298,7 @@ mod tests {
         fn issue<'a>(
             &'a self,
             _config: &'a AcmeConfig,
+            _attempt: &'a crate::acme::backoff::Attempt,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>>
         {
             let call_count = self.call_count.clone();

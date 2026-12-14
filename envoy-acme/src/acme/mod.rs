@@ -20,7 +20,7 @@ use crate::config::AcmeConfig;
 use crate::errors::AcmeError;
 use crate::metrics;
 
-use backoff::BackoffState;
+use backoff::{Attempt, BackoffState};
 
 const ACCOUNT_FILE: &str = "account.json";
 const CERT_FILE: &str = "cert.pem";
@@ -150,6 +150,7 @@ pub(crate) trait Issuer: Send + Sync {
     fn issue<'a>(
         &'a self,
         config: &'a AcmeConfig,
+        attempt: &'a Attempt,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>>;
 }
 
@@ -159,6 +160,7 @@ impl Issuer for RealIssuer {
     fn issue<'a>(
         &'a self,
         config: &'a AcmeConfig,
+        attempt: &'a Attempt,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>> {
         Box::pin(async move {
             let account = account::load_or_create_account(
@@ -170,7 +172,7 @@ impl Issuer for RealIssuer {
             .await?;
             let account_client = client::RealAcmeAccount(&account);
             // SDK-blocked: only reachable via the Pebble integration-test job.
-            order::issue_certificate(config, &account_client).await
+            order::issue_certificate(config, &account_client, attempt).await
         })
     }
 }
@@ -205,6 +207,14 @@ fn should_emit_rate_limited_log(
         *last_log = Some(now);
     }
     emit
+}
+
+/// The certificate in `state_dir`.
+struct CachedBundle {
+    bundle: CertBundle,
+    not_after: i64,
+    /// The configured names which it is not for.
+    missing: Vec<String>,
 }
 
 /// Per-domain ACME renewal state machine that checks, issues, and caches TLS certificates each tick.
@@ -268,14 +278,15 @@ impl AcmeStateMachine {
     /// tick_at(now)
     ///   ├─ create state_dir if missing
     ///   ├─ load persisted backoff.json
-    ///   ├─ if backoff.is_blocked(now)  →  log + return Ok(())     [no-op]
-    ///   ├─ load cached cert from state_dir
-    ///   ├─ if cert exists && !needs_renewal(now)  →  publish + return Ok(())
+    ///   ├─ load cached cert from state_dir, and publish it if it is still valid
+    ///   ├─ if cert exists && !needs_renewal(now)  →  return Ok(())
+    ///   ├─ if backoff.is_blocked(now)  →  log + return Ok(())
     ///   └─ issuer.issue(config)
     ///       ├─ Ok(bundle)  →  persist + publish + clear backoff + return Ok(())
     ///       └─ Err(e)
-    ///           ├─ RateLimited  →  record_rate_limit (persist) + return Err(e)
-    ///           └─ other        →  return Err(e)  [retry next tick]
+    ///           ├─ RateLimited         →  back off (persisted) + return Err(e)
+    ///           ├─ the attempt had begun  →  back off (persisted before) + return Err(e)
+    ///           └─ other               →  return Err(e)  [retry next tick]
     /// ```
     pub async fn tick_at(&mut self, now_unix: i64) -> Result<(), AcmeError> {
         let emit_heartbeat = self.should_emit_heartbeat();
@@ -289,6 +300,10 @@ impl AcmeStateMachine {
 
         // Reload persisted backoff so that restarts respect next_retry_at.
         self.backoff = load_backoff(&self.config.state_dir).await;
+        let order_id = backoff::order_id(&self.config.directory_uri, &self.config.domains);
+        if self.backoff.order != order_id {
+            self.backoff.clear();
+        }
 
         let domain = self
             .config
@@ -306,11 +321,49 @@ impl AcmeStateMachine {
                 .unwrap_or(0),
         );
 
+        // A certificate which is still valid is published whether or not it is due for renewal, so
+        // that it is there after a restart even if a new one can't be had.
+        let cached = self.load_cached_bundle().await?;
+        if let Some(CachedBundle {
+            bundle,
+            not_after,
+            missing,
+        }) = cached
+        {
+            self.last_not_after_unix = Some(not_after);
+            if let Ok(not_after_unix) = u64::try_from(not_after) {
+                metrics::set_cert_not_after(domain, not_after_unix);
+            }
+            let due = !missing.is_empty()
+                || renewal::needs_renewal_at_with_domain_offset(
+                    not_after,
+                    now_unix,
+                    self.config.renewal_window_days,
+                    domain,
+                );
+            let published = if not_after > now_unix {
+                self.publish("cached", &bundle)
+            } else {
+                Ok(())
+            };
+            if !due {
+                published?;
+                if emit_heartbeat {
+                    self.emit_heartbeat(now_unix, false);
+                }
+                return Ok(());
+            }
+            // Not being able to publish the old one is no reason not to renew it.
+            if let Err(e) = published {
+                error!(domain = %domain, error = %e, "could not publish the cached certificate");
+            }
+        }
+
         if self.backoff.is_blocked(now_unix) {
             let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
             debug!(
                 domain = %domain,
-                reason = "rate-limit backoff active",
+                reason = "backoff active",
                 next_retry_at,
                 "skipping issuance"
             );
@@ -320,29 +373,18 @@ impl AcmeStateMachine {
             return Ok(());
         }
 
-        let cached = self.load_cached_bundle().await?;
-        if let Some((bundle, not_after)) = cached {
-            self.last_not_after_unix = Some(not_after);
-            if let Ok(not_after_unix) = u64::try_from(not_after) {
-                metrics::set_cert_not_after(domain, not_after_unix);
-            }
-            if !renewal::needs_renewal_at_with_domain_offset(
-                not_after,
-                now_unix,
-                self.config.renewal_window_days,
-                domain,
-            ) {
-                self.publish("cached", &bundle)?;
-                if emit_heartbeat {
-                    self.emit_heartbeat(now_unix, false);
-                }
-                return Ok(());
-            }
-        }
-
         let issuance_started = Instant::now();
         let timeout = Duration::from_secs(self.config.issuance_timeout_seconds);
-        match tokio::time::timeout(timeout, self.issuer.issue(&self.config)).await {
+        let before = self.backoff.clone();
+        let failed = before.after_failure(now_unix, backoff::BEGUN_DELAY_SECS, &order_id);
+        let attempt = Attempt::new(&self.config.state_dir, failed);
+        let result = tokio::time::timeout(timeout, self.issuer.issue(&self.config, &attempt)).await;
+        if attempt.has_begun() {
+            self.backoff = attempt.failed().clone();
+            let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
+            metrics::set_next_retry_at(domain, u64::try_from(next_retry_at).unwrap_or(0));
+        }
+        match result {
             Ok(Ok(bundle)) => {
                 let elapsed = issuance_started.elapsed();
 
@@ -368,8 +410,13 @@ impl AcmeStateMachine {
                     return Err(e);
                 }
 
-                self.persist_bundle(&bundle).await?;
-                self.publish("issued", &bundle)?;
+                if let Err(e) = self.persist_bundle(&bundle).await {
+                    metrics::record_issuance_failure(domain, elapsed);
+                    metrics::set_consecutive_failures(domain, self.backoff.consecutive_failures);
+                    return Err(e);
+                }
+                // It is saved, so it was issued, and the next tick publishes it if this can't.
+                let published = self.publish("issued", &bundle);
 
                 match renewal::cert_not_after_unix(&bundle.cert_pem) {
                     Ok(v) => {
@@ -395,27 +442,50 @@ impl AcmeStateMachine {
                 if emit_heartbeat {
                     self.emit_heartbeat(now_unix, false);
                 }
-                Ok(())
+                published
             }
             Ok(Err(e)) => {
                 let elapsed = issuance_started.elapsed();
                 let error_class = backoff::classify_acme_error(&e);
                 let problem_type = acme_problem_type(&e).unwrap_or("unknown");
+                if attempt.has_begun() {
+                    warn!(
+                        domain = %domain,
+                        reason = %e,
+                        next_retry_at = self.backoff.next_retry_at.unwrap_or(0),
+                        consecutive_failures = self.backoff.consecutive_failures,
+                        "issuance failed, backing off so as not to reach the CA's limits; \
+                         once the cause is fixed, delete backoff.json in state_dir to retry \
+                         at the next tick"
+                    );
+                }
                 match error_class {
                     backoff::ErrorClass::RateLimited => {
                         metrics::record_issuance_failure(domain, elapsed);
-                        self.backoff.record_rate_limit(now_unix);
-                        persist_backoff(&self.config.state_dir, &self.backoff).await?;
-                        let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
-                        info!(
-                            domain = %domain,
-                            reason = "rate-limited by ACME server",
-                            next_retry_at,
-                            consecutive_failures = self.backoff.consecutive_failures,
-                            "rate-limited by ACME server, backing off"
-                        );
-                        if let Ok(next_retry_at_unix) = u64::try_from(next_retry_at) {
-                            metrics::set_next_retry_at(domain, next_retry_at_unix);
+                        // Once it has begun, there is a longer wait already.
+                        if !attempt.has_begun() {
+                            self.backoff = before.after_failure(
+                                now_unix,
+                                backoff::RATE_LIMITED_DELAY_SECS,
+                                &order_id,
+                            );
+                            let next_retry_at = self.backoff.next_retry_at.unwrap_or(0);
+                            metrics::set_next_retry_at(
+                                domain,
+                                u64::try_from(next_retry_at).unwrap_or(0),
+                            );
+                            if let Err(e) =
+                                persist_backoff(&self.config.state_dir, &self.backoff).await
+                            {
+                                error!(domain = %domain, error = %e, "could not save the backoff");
+                            }
+                            info!(
+                                domain = %domain,
+                                reason = "rate-limited by ACME server",
+                                next_retry_at = self.backoff.next_retry_at.unwrap_or(0),
+                                consecutive_failures = self.backoff.consecutive_failures,
+                                "rate-limited by ACME server, backing off"
+                            );
                         }
                         metrics::set_account_state(domain, 0);
                     }
@@ -465,7 +535,8 @@ impl AcmeStateMachine {
                     domain = %domain,
                     reason = "issuance timeout exceeded",
                     timeout_seconds = self.config.issuance_timeout_seconds,
-                    "issuance exceeded timeout; will retry next tick"
+                    next_retry_at = self.backoff.next_retry_at.unwrap_or(0),
+                    "issuance exceeded timeout"
                 );
                 if emit_heartbeat {
                     self.emit_heartbeat(now_unix, false);
@@ -519,7 +590,7 @@ impl AcmeStateMachine {
         }
     }
 
-    async fn load_cached_bundle(&self) -> Result<Option<(CertBundle, i64)>, AcmeError> {
+    async fn load_cached_bundle(&self) -> Result<Option<CachedBundle>, AcmeError> {
         let cert_path = self.config.state_dir.join(CERT_FILE);
         let key_path = self.config.state_dir.join(KEY_FILE);
         if !cert_path.exists() || !key_path.exists() {
@@ -582,18 +653,34 @@ impl AcmeStateMachine {
             })?;
         let bundle = CertBundle { cert_pem, key_pem };
 
-        if let Err(e) = validate_bundle(&self.config, &bundle) {
-            let reason = match &e {
-                AcmeError::OrderFailed(msg) => msg.as_str(),
-                // Safety net: validate_bundle only returns OrderFailed.
-                _ => "bundle validation failed",
-            };
-            warn!(domain = %domain, reason = %reason, "cached bundle invalid; will re-issue");
-            return Ok(None);
+        let missing = match missing_names(&self.config, &bundle) {
+            Ok(missing) => missing,
+            Err(e) => {
+                let reason = match &e {
+                    AcmeError::OrderFailed(msg) => msg.as_str(),
+                    // Safety net: missing_names only returns OrderFailed.
+                    _ => "bundle validation failed",
+                };
+                warn!(domain = %domain, reason = %reason, "cached bundle invalid; will re-issue");
+                return Ok(None);
+            }
+        };
+        if !missing.is_empty() {
+            let reason = missing_names_reason(&missing);
+            if missing.len() == self.config.domains.len() {
+                warn!(domain = %domain, reason = %reason, "cached bundle invalid; will re-issue");
+                return Ok(None);
+            }
+            // It is still of use to the names it has.
+            warn!(domain = %domain, reason = %reason, "cached bundle incomplete; will re-issue");
         }
 
         let not_after = renewal::cert_not_after_unix(&bundle.cert_pem)?;
-        Ok(Some((bundle, not_after)))
+        Ok(Some(CachedBundle {
+            bundle,
+            not_after,
+            missing,
+        }))
     }
 
     async fn persist_bundle(&self, bundle: &CertBundle) -> Result<(), AcmeError> {
@@ -729,7 +816,26 @@ async fn persist_backoff(state_dir: &Path, state: &BackoffState) -> Result<(), A
 /// fails; the reason names the specific check so operators can distinguish a
 /// CA-side problem from a config-side one.
 fn validate_bundle(config: &AcmeConfig, bundle: &CertBundle) -> Result<(), AcmeError> {
-    let cert_spki_der: Vec<u8> = {
+    let missing = missing_names(config, bundle)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(AcmeError::OrderFailed(missing_names_reason(&missing)))
+}
+
+fn missing_names_reason(missing: &[String]) -> String {
+    format!(
+        "cert SANs missing configured domain(s): {}",
+        missing.join(", ")
+    )
+}
+
+/// The domains in `config.domains` which `bundle.cert_pem` does not cover.
+///
+/// Returns `Err(AcmeError::OrderFailed(reason))` if it can't be used at all:
+/// it doesn't parse, or the key is not the cert's.
+fn missing_names(config: &AcmeConfig, bundle: &CertBundle) -> Result<Vec<String>, AcmeError> {
+    let (missing, cert_spki_der) = {
         let (_, pem_doc) = x509_parser::pem::parse_x509_pem(&bundle.cert_pem)
             .map_err(|e| AcmeError::OrderFailed(format!("cert.pem PEM parse failed: {e}")))?;
         let cert = pem_doc
@@ -761,21 +867,14 @@ fn validate_bundle(config: &AcmeConfig, bundle: &CertBundle) -> Result<(), AcmeE
             .map(|d| d.to_ascii_lowercase())
             .collect();
 
-        let missing: Vec<&str> = configured_lc
+        let missing: Vec<String> = configured_lc
             .iter()
             .zip(config.domains.iter())
             .filter(|(lc, _)| !cert_dns_names.contains(lc.as_str()))
-            .map(|(_, orig)| orig.as_str())
+            .map(|(_, orig)| orig.clone())
             .collect();
 
-        if !missing.is_empty() {
-            return Err(AcmeError::OrderFailed(format!(
-                "cert SANs missing configured domain(s): {}",
-                missing.join(", ")
-            )));
-        }
-
-        cert.subject_pki.raw.to_vec()
+        (missing, cert.subject_pki.raw.to_vec())
     };
 
     let key_str = std::str::from_utf8(&bundle.key_pem)
@@ -788,7 +887,7 @@ fn validate_bundle(config: &AcmeConfig, bundle: &CertBundle) -> Result<(), AcmeE
         ));
     }
 
-    Ok(())
+    Ok(missing)
 }
 
 #[cfg(test)]
@@ -1009,6 +1108,7 @@ mod tests {
         fn issue<'a>(
             &'a self,
             _config: &'a AcmeConfig,
+            attempt: &'a Attempt,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>>
         {
             let result = self
@@ -1018,8 +1118,18 @@ mod tests {
                 .drain(..1)
                 .next()
                 .unwrap_or_else(|| Err(AcmeError::OrderFailed("mock exhausted".into())));
-            Box::pin(async move { result })
+            Box::pin(async move {
+                if matches!(result, Ok(_) | Err(AcmeError::ValidationFailed(_))) {
+                    attempt.begin().await?;
+                }
+                result
+            })
         }
+    }
+
+    fn test_order_id(dir: &Path) -> String {
+        let config = test_config(dir);
+        backoff::order_id(&config.directory_uri, &config.domains)
     }
 
     fn rate_limit_error() -> AcmeError {
@@ -1094,7 +1204,8 @@ mod tests {
         );
         sm.tick_at(now_unix).await.unwrap();
 
-        assert_eq!(sink_clone.call_count(), 1);
+        // The old one, which is still valid, and then the new one.
+        assert_eq!(sink_clone.call_count(), 2);
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -1281,7 +1392,7 @@ mod tests {
         const JITTER: i64 = (MAX_DELAY as f64 * 0.20) as i64;
 
         for consecutive in [0u32, 5, 10, 20, 50, 100] {
-            let next = backoff::compute_next_retry_at(0, consecutive);
+            let next = backoff::compute_next_retry_at(0, consecutive, backoff::BEGUN_DELAY_SECS);
             let delay = next;
             assert!(
                 delay <= MAX_DELAY + JITTER,
@@ -1470,10 +1581,10 @@ mod tests {
         );
     }
 
-    /// A cert whose SANs cover FEWER names than configured must be rejected.
+    /// A cert whose SANs cover FEWER names than configured is kept, but to be renewed.
     #[tokio::test]
     #[traced_test]
-    async fn load_cached_bundle_none_when_cert_sans_missing_configured_domain() {
+    async fn load_cached_bundle_says_which_configured_domain_cert_sans_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
 
@@ -1497,10 +1608,7 @@ mod tests {
         );
 
         let loaded = sm.load_cached_bundle().await.unwrap();
-        assert!(
-            loaded.is_none(),
-            "cert missing a configured SAN must be rejected"
-        );
+        assert_eq!(loaded.unwrap().missing, ["b.example.test"]);
         assert!(
             logs_contain("cert SANs missing configured domain(s)"),
             "warn log must name the missing domain(s)"
@@ -1770,15 +1878,15 @@ mod tests {
             }
         }
 
-        let issuer = Box::new(MockIssuer::with_results(vec![Err(AcmeError::OrderFailed(
-            "network down".into(),
+        let issuer = Box::new(MockIssuer::with_results(vec![Err(AcmeError::Protocol(
+            instant_acme::Error::Str("network down"),
         ))]));
         let mut sm =
             AcmeStateMachine::new_with_issuer(test_config(tmp.path()), Box::new(DevNull), issuer);
 
         let err = sm.tick_at(1_000_000).await.unwrap_err();
 
-        assert!(matches!(err, AcmeError::OrderFailed(ref msg) if msg == "network down"));
+        assert!(matches!(err, AcmeError::Protocol(_)), "{err:?}");
         assert_eq!(sm.backoff, BackoffState::default());
         assert!(!tmp.path().join(BACKOFF_FILE).exists());
 
@@ -2271,6 +2379,7 @@ mod tests {
             serde_json::to_vec(&BackoffState {
                 consecutive_failures: 2,
                 next_retry_at: Some(next_retry_at),
+                order: test_order_id(tmp.path()),
             })
             .unwrap(),
         )
@@ -2333,16 +2442,20 @@ mod tests {
         )));
     }
 
-    /// A `MockIssuer` whose `issue` future never resolves.
+    /// A `MockIssuer` whose `issue` future never resolves, once the attempt has begun.
     struct HangingIssuer;
 
     impl Issuer for HangingIssuer {
         fn issue<'a>(
             &'a self,
             _config: &'a AcmeConfig,
+            attempt: &'a Attempt,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>>
         {
-            Box::pin(std::future::pending())
+            Box::pin(async {
+                attempt.begin().await?;
+                std::future::pending().await
+            })
         }
     }
 
@@ -2375,10 +2488,10 @@ mod tests {
         );
     }
 
-    /// A timeout records a failure metric but does not escalate backoff.
+    /// A timeout records a failure metric and backs off, as the CA may have been validating.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn issuance_timeout_records_failure_metric_and_no_backoff_escalation() {
+    async fn issuance_timeout_records_failure_metric_and_backs_off() {
         let _guard = crate::metrics::test_lock();
         crate::metrics::reset_test_state();
 
@@ -2399,8 +2512,8 @@ mod tests {
 
         let _ = sm.tick_at(1_000_000).await;
 
-        assert_eq!(sm.backoff, BackoffState::default());
-        assert!(!tmp.path().join(BACKOFF_FILE).exists());
+        assert!(sm.backoff.is_blocked(1_000_000 + 10 * 60));
+        assert!(tmp.path().join(BACKOFF_FILE).exists());
 
         let metrics: HashSet<_> = crate::metrics::take_test_updates().into_iter().collect();
         assert!(
@@ -2642,5 +2755,217 @@ mod tests {
             logs_contain("cached bundle invalid"),
             "warn log must mention invalid cached bundle"
         );
+    }
+
+    /// A state machine with a certificate cached which is valid for `days` from `now_unix`, or
+    /// with none, and what it publishes; `publishes` is whether its sink works.
+    fn machine(
+        dir: &Path,
+        now_unix: i64,
+        days: Option<i64>,
+        publishes: bool,
+        results: Vec<Result<CertBundle, AcmeError>>,
+    ) -> (AcmeStateMachine, std::sync::Arc<MockCertSink>) {
+        struct Sink(std::sync::Arc<MockCertSink>, bool);
+        impl CertSink for Sink {
+            fn publish(&self, name: &str, bundle: &CertBundle) -> Result<(), SinkError> {
+                self.0.publish(name, bundle)?;
+                self.1
+                    .then_some(())
+                    .ok_or_else(|| std::io::Error::other("disk full").into())
+            }
+        }
+        if let Some(days) = days {
+            let (cert, key) = generate_cert(now_unix + days * 86_400, &["a.example.test"]);
+            std::fs::write(dir.join(CERT_FILE), &cert).unwrap();
+            std::fs::write(dir.join(KEY_FILE), &key).unwrap();
+            std::fs::write(dir.join(SENTINEL_FILE), sha256_hex(&cert)).unwrap();
+        }
+        let sink = std::sync::Arc::new(MockCertSink::default());
+        let issuer = Box::new(MockIssuer::with_results(results));
+        let sm = AcmeStateMachine::new_with_issuer(
+            test_config(dir),
+            Box::new(Sink(sink.clone(), publishes)),
+            issuer,
+        );
+        (sm, sink)
+    }
+
+    fn new_bundle(now_unix: i64) -> CertBundle {
+        let (cert_pem, key_pem) = generate_cert(now_unix + 90 * 86_400, &["a.example.test"]);
+        CertBundle { cert_pem, key_pem }
+    }
+
+    #[tokio::test]
+    async fn failed_validation_waits_and_keeps_the_old_certificate_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let failed = Err(AcmeError::ValidationFailed("a.example.test: no".into()));
+        let (mut sm, sink) = machine(
+            tmp.path(),
+            now,
+            Some(1),
+            true,
+            vec![failed, Ok(new_bundle(now))],
+        );
+        assert!(sm.tick_at(now).await.is_err());
+        assert_eq!(sink.call_count(), 1);
+        // Not asked for again at the next ticks, but published at each.
+        sm.tick_at(now + 60).await.unwrap();
+        sm.tick_at(now + 11 * 60).await.unwrap();
+        assert_eq!((sink.call_count(), sm.backoff.consecutive_failures), (3, 1));
+        // Fixed, and not waited for.
+        std::fs::remove_file(tmp.path().join(BACKOFF_FILE)).unwrap();
+        sm.tick_at(now + 12 * 60).await.unwrap();
+        assert_eq!((sink.call_count(), sm.backoff.consecutive_failures), (5, 0));
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_is_not_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let (mut sm, sink) = machine(
+            tmp.path(),
+            now,
+            Some(-1),
+            true,
+            vec![Err(AcmeError::Timeout)],
+        );
+        assert!(sm.tick_at(now).await.is_err());
+        assert_eq!(sink.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_due_is_renewed_though_the_old_one_cannot_be_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let (mut sm, _) = machine(tmp.path(), now, Some(1), false, vec![Ok(new_bundle(now))]);
+        // The new one cannot be either, but is saved, so it need not be asked for again.
+        assert!(matches!(sm.tick_at(now).await, Err(AcmeError::Sink(_))));
+        let not_after = sm.load_cached_bundle().await.unwrap().unwrap().not_after;
+        assert_eq!(not_after, now + 90 * 86_400);
+        assert_eq!(sm.last_renewal_at_unix, u64::try_from(now).ok());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_which_cannot_be_saved_is_not_asked_for_at_every_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let (mut sm, _) = machine(tmp.path(), now, None, true, vec![Ok(new_bundle(now))]);
+        // A file can't be written over a directory with something in it.
+        std::fs::create_dir_all(tmp.path().join(KEY_FILE).join("full")).unwrap();
+        assert!(matches!(
+            sm.tick_at(now).await,
+            Err(AcmeError::IoContext { .. })
+        ));
+        std::fs::remove_dir_all(tmp.path().join(KEY_FILE)).unwrap();
+        sm.tick_at(now + 60).await.unwrap();
+        assert_eq!(sm.backoff.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_certificate_is_not_asked_for_at_every_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let (cert_pem, key_pem) = generate_cert(now + 90 * 86_400, &["other.test"]);
+        let wrong = Ok(CertBundle { cert_pem, key_pem });
+        let (mut sm, _) = machine(tmp.path(), now, None, true, vec![wrong]);
+        assert!(sm.tick_at(now).await.is_err());
+        sm.tick_at(now + 60).await.unwrap();
+        assert_eq!(sm.backoff.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_cut_short_is_waited_for_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let hanging = || {
+            let sink = Box::new(MockCertSink::default());
+            AcmeStateMachine::new_with_issuer(
+                test_config(tmp.path()),
+                sink,
+                Box::new(HangingIssuer),
+            )
+        };
+        // Killed while the CA validates.
+        let mut sm = hanging();
+        let killed = tokio::time::timeout(Duration::from_secs(1), sm.tick_at(now)).await;
+        assert!(killed.is_err());
+        // This would hang if it asked again.
+        let mut sm = hanging();
+        let ticked = tokio::time::timeout(Duration::from_secs(1), sm.tick_at(now + 60)).await;
+        assert!(ticked.expect("should wait").is_ok());
+        assert_eq!(sm.backoff.consecutive_failures, 1);
+    }
+
+    /// Fails with the problem type `.0`, once the attempt has begun.
+    struct FailsOnceBegun(&'static str);
+
+    impl Issuer for FailsOnceBegun {
+        fn issue<'a>(
+            &'a self,
+            _config: &'a AcmeConfig,
+            attempt: &'a Attempt,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<CertBundle, AcmeError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                attempt.begin().await?;
+                let urn = format!("urn:ietf:params:acme:error:{}", self.0);
+                let problem: instant_acme::Problem =
+                    serde_json::from_value(serde_json::json!({ "type": urn })).unwrap();
+                Err(AcmeError::Protocol(problem.into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn once_begun_the_wait_is_the_long_one_whatever_the_error() {
+        use backoff::ErrorClass::{Permanent, RateLimited, RecoveryRequired, Transient};
+        for (problem, class) in [
+            ("rateLimited", RateLimited),
+            ("malformed", Permanent),
+            ("unauthorized", RecoveryRequired),
+            ("serverInternal", Transient),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let now = 1_000_000i64;
+            let sink = Box::new(MockCertSink::default());
+            let issuer = Box::new(FailsOnceBegun(problem));
+            let mut sm = AcmeStateMachine::new_with_issuer(test_config(tmp.path()), sink, issuer);
+            let error = sm.tick_at(now).await.unwrap_err();
+            assert_eq!(backoff::classify_acme_error(&error), class);
+            // 15 minutes, less the jitter, in memory and on disk.
+            let saved = load_backoff(tmp.path()).await;
+            assert!(saved.is_blocked(now + 11 * 60), "{problem}: {saved:?}");
+            assert_eq!((saved.consecutive_failures, &saved), (1, &sm.backoff));
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_for_if_the_wait_cannot_be_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let (mut sm, _) = machine(tmp.path(), now, None, true, vec![Ok(new_bundle(now))]);
+        std::fs::create_dir_all(tmp.path().join(BACKOFF_FILE).join("full")).unwrap();
+        assert!(matches!(
+            sm.tick_at(now).await,
+            Err(AcmeError::IoContext { .. })
+        ));
+        assert!(!tmp.path().join(CERT_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_name_added_is_asked_for_at_once_and_the_old_certificate_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_000_000i64;
+        let failed = || Err(AcmeError::ValidationFailed("no".into()));
+        let (mut sm, sink) = machine(tmp.path(), now, Some(1), true, vec![failed(), failed()]);
+        assert!(sm.tick_at(now).await.is_err());
+        sm.config.domains.push("b.example.test".into());
+        assert!(sm.tick_at(now + 60).await.is_err());
+        assert_eq!((sink.call_count(), sm.backoff.consecutive_failures), (2, 1));
+        // The wait is now for both names.
+        sm.tick_at(now + 120).await.unwrap();
+        assert_eq!(sink.call_count(), 3);
     }
 }

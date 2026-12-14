@@ -1,9 +1,9 @@
 services:
   challtestsrv:
     image: ghcr.io/letsencrypt/pebble-challtestsrv:latest
-    # Start with no default A record; the CI step registers example.test → envoy
-    # via the management API on :8055 after the stack is up.
-    command: -defaultIPv4 "" -defaultIPv6 ""
+    # Every name is Envoy's address, so that the first validation can succeed:
+    # after one which fails, the module waits before it tries again.
+    command: -defaultIPv4 ${ENVOY_ADDRESS:-10.133.7.10} -defaultIPv6 ""
     ports:
     - "127.0.0.1:${CHALLTESTSRV_PORT:-8055}:8055"
 
@@ -73,6 +73,9 @@ services:
     - "2000"
     environment:
       ENVOY_DYNAMIC_MODULES_SEARCH_PATH: /etc/envoy/modules
+    networks:
+      default:
+        ipv4_address: ${ENVOY_ADDRESS:-10.133.7.10}
 
   upstream:
     build:
@@ -83,3 +86,9 @@ services:
 
 volumes:
   pem:
+
+networks:
+  default:
+    ipam:
+      config:
+      - subnet: ${SUBNET:-10.133.7.0/24}
