@@ -32,6 +32,9 @@ ignore = [
     # fallback (src/config.rs) and SDS secret YAML generation
     # (src/cert_sink/filesystem.rs). Migration tracked in #133.
     { crate = "serde_yaml@0.9.34", reason = "upstream deprecated 2024-03; migration to serde_yml or a hand-rolled SDS writer tracked in #133" },
+
+    # serde_yaml's parser. It goes when serde_yaml does.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained and has no safe upgrade; only used by serde_yaml, whose replacement is tracked in #133" },
 ]
 
 # ── License checks ────────────────────────────────────────────────────────────
