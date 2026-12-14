@@ -6,14 +6,12 @@
 //! `tokio::time::timeout` cancellation, or a future drop/abort.  The TTL eviction
 //! built into `ChallengeStore` remains as defence-in-depth but is no longer the
 //! primary cleanup mechanism.
-use instant_acme::{
-    Authorization, AuthorizationStatus, Challenge, ChallengeType, Identifier, NewOrder, OrderStatus,
-};
-use rcgen::{CertificateParams, KeyPair};
+use instant_acme::{AuthorizationStatus, ChallengeType, Identifier, NewOrder, OrderStatus};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use tokio::time::{sleep, Duration};
 
 use crate::acme::backoff::Attempt;
-use crate::acme::client::AcmeAccount;
+use crate::acme::client::{AcmeAccount, Authorization, Challenge};
 use crate::cert_sink::CertBundle;
 use crate::challenge_store;
 use crate::config::AcmeConfig;
@@ -57,7 +55,7 @@ fn build_identifiers(domains: &[String]) -> Vec<Identifier> {
 /// - Returns `AcmeError::NoChallenge` when the authorization is `Pending` but
 ///   contains no `http-01` challenge.
 fn evaluate_authorization(authz: &Authorization) -> Result<AuthorizationAction<'_>, AcmeError> {
-    let Identifier::Dns(domain) = &authz.identifier;
+    let domain = &authz.domain;
 
     if !matches!(
         authz.status,
@@ -76,7 +74,8 @@ fn evaluate_authorization(authz: &Authorization) -> Result<AuthorizationAction<'
     let challenge = authz
         .challenges
         .iter()
-        .find(|c| c.r#type == ChallengeType::Http01)
+        // One with no token can't be answered: only a type we don't know has none.
+        .find(|c| c.r#type == ChallengeType::Http01 && !c.token.is_empty())
         .ok_or_else(|| AcmeError::NoChallenge(domain.clone()))?;
 
     Ok(AuthorizationAction::Register { challenge })
@@ -94,7 +93,7 @@ fn classify_poll_status(status: OrderStatus) -> PollDecision {
 /// Why the CA could not validate each domain it could not, as it says.
 fn validation_errors(authorizations: &[Authorization]) -> Vec<String> {
     let of_domain = |authz: &Authorization| {
-        let Identifier::Dns(domain) = &authz.identifier;
+        let domain = &authz.domain;
         let error = authz.challenges.iter().find_map(|c| c.error.as_ref())?;
         Some(format!("{domain}: {error}"))
     };
@@ -107,7 +106,10 @@ fn validation_errors(authorizations: &[Authorization]) -> Vec<String> {
 /// certificate-signing request suitable for passing to `Order::finalize`.
 fn build_csr(domains: &[String]) -> Result<(KeyPair, Vec<u8>), AcmeError> {
     let key_pair = KeyPair::generate()?;
-    let params = CertificateParams::new(domains.to_vec())?;
+    let mut params = CertificateParams::new(domains.to_vec())?;
+    // rcgen's default has a common name of its own, which a CA may take for a domain, and
+    // refuse. The domains are the subject alternative names.
+    params.distinguished_name = DistinguishedName::new();
     let csr = params.serialize_request(&key_pair)?;
     Ok((key_pair, csr.der().to_vec()))
 }
@@ -144,11 +146,7 @@ pub async fn issue_certificate(
 ) -> Result<CertBundle, AcmeError> {
     let identifiers = build_identifiers(&config.domains);
 
-    let mut order = account
-        .new_order(&NewOrder {
-            identifiers: &identifiers,
-        })
-        .await?;
+    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
 
     let mut guard = scopeguard::guard(Vec::<String>::new(), |tokens| {
         for token in &tokens {
@@ -223,7 +221,7 @@ pub async fn issue_certificate(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use instant_acme::{Authorization, ChallengeType, Identifier, OrderState};
+    use instant_acme::{AuthorizationState, OrderState};
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -283,6 +281,13 @@ mod tests {
         assert_eq!(begins(ready()).await, (true, true));
     }
 
+    /// As the order's client makes one, of what the CA sent.
+    fn authz_of(raw: serde_json::Value) -> Authorization {
+        let state: AuthorizationState =
+            serde_json::from_value(raw).expect("fixture must deserialise");
+        Authorization::from(&state)
+    }
+
     fn make_authz(status: &str, domain: &str, challenge_types: &[&str]) -> Authorization {
         let challenges: Vec<serde_json::Value> = challenge_types
             .iter()
@@ -303,7 +308,7 @@ mod tests {
             "identifier": {"type": "dns", "value": domain},
             "challenges": challenges
         });
-        serde_json::from_value(raw).expect("fixture must deserialise")
+        authz_of(raw)
     }
 
     fn make_authz_with_token(
@@ -323,7 +328,7 @@ mod tests {
                 "status": "pending"
             }]
         });
-        serde_json::from_value(raw).expect("fixture must deserialise")
+        authz_of(raw)
     }
 
     /// Build a single `Pending` HTTP-01 authorization with an explicit token
@@ -336,7 +341,7 @@ mod tests {
             "identifier": {"type": "dns", "value": "example.test"},
             "challenges": [{"type": "http-01", "url": "https://acme.test/chal/0", "token": token, "status": "pending"}]
         });
-        serde_json::from_value(raw).expect("fixture must deserialise")
+        authz_of(raw)
     }
 
     #[test]
@@ -387,6 +392,315 @@ mod tests {
             matches!(err, AcmeError::NoChallenge(ref d) if d == "no-http.test"),
             "unexpected error: {err:?}"
         );
+    }
+
+    /// An authorization as Let's Encrypt's staging sends it: `dns-persist-01` has no token,
+    /// and has fields of its own.
+    ///
+    /// The tokens have `test` in them, as the challenge store is shared by all the tests.
+    fn lets_encrypt_authz(base_url: &str, test: &str) -> serde_json::Value {
+        let challenge = |r#type: &str| {
+            serde_json::json!({
+                "type": r#type,
+                "url": format!("{base_url}/acme/chall/{type}"),
+                "status": "pending",
+                "token": format!("token-{test}-{type}")
+            })
+        };
+        serde_json::json!({
+            "identifier": {"type": "dns", "value": "example.test"},
+            "status": "pending",
+            "expires": "2099-01-01T00:00:00Z",
+            "challenges": [
+                {
+                    "type": "dns-persist-01",
+                    "url": format!("{base_url}/acme/chall/dns-persist-01"),
+                    "status": "pending",
+                    "accounturi": format!("{base_url}/acme/acct/1"),
+                    "issuer-domain-names": ["letsencrypt.org"]
+                },
+                challenge("tls-alpn-01"),
+                challenge("dns-01"),
+                challenge("http-01")
+            ]
+        })
+    }
+
+    #[test]
+    fn evaluate_authorization_ignores_a_challenge_without_a_token() {
+        let authz = authz_of(lets_encrypt_authz("https://acme.test", "unit"));
+        assert_eq!(authz.challenges.len(), 4);
+        let unknown = &authz.challenges[0];
+        assert_eq!(
+            unknown.r#type,
+            ChallengeType::Unknown("dns-persist-01".to_owned())
+        );
+        assert!(unknown.token.is_empty());
+        match evaluate_authorization(&authz).expect("should succeed") {
+            AuthorizationAction::Register { challenge } => {
+                assert_eq!(challenge.r#type, ChallengeType::Http01);
+                assert_eq!(challenge.token, "token-unit-http-01");
+                assert_eq!(challenge.url, "https://acme.test/acme/chall/http-01");
+            }
+            AuthorizationAction::Skip => panic!("expected Register, got Skip"),
+        }
+
+        // None is answered with an empty token, whatever its type.
+        let authz = authz_of(serde_json::json!({
+            "identifier": {"type": "dns", "value": "no-token.test"},
+            "status": "pending",
+            "challenges": [{"type": "http-01", "url": "https://acme.test/chal/0", "status": "pending"}]
+        }));
+        let err = evaluate_authorization(&authz).expect_err("should fail");
+        assert!(
+            matches!(err, AcmeError::NoChallenge(ref d) if d == "no-token.test"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// A CA for one order, for `example.test`, which becomes ready, or else invalid. `told` is
+    /// called when the CA is told that the HTTP-01 challenge is ready.
+    async fn mock_ca(
+        test: &'static str,
+        validates: bool,
+        told: impl Fn() + Send + Sync + 'static,
+    ) -> crate::acme::account_test_server::MockAcmeServer {
+        use crate::acme::account_test_server::{CannedResponse, MockAcmeServer, ResponseTable};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        MockAcmeServer::start(|base_url| {
+            let json = |status: u16, location: Option<&str>, body: serde_json::Value| {
+                let location = location.map(|l| ("Location".to_owned(), format!("{base_url}{l}")));
+                CannedResponse {
+                    status,
+                    headers: location.into_iter().collect(),
+                    body: serde_json::to_vec(&body).expect("json"),
+                }
+            };
+            let order = |status: &str| {
+                serde_json::json!({
+                    "status": status,
+                    "authorizations": [format!("{base_url}/acme/authz/1")],
+                    "finalize": format!("{base_url}/acme/finalize/1"),
+                    "certificate": format!("{base_url}/acme/cert/1")
+                })
+            };
+            let authz = lets_encrypt_authz(base_url, test);
+            let mut challenge = authz["challenges"][3].clone();
+            challenge["status"] = "processing".into();
+            // As it is once the CA has looked, and not found.
+            let mut failed = authz.clone();
+            failed["status"] = "invalid".into();
+            failed["challenges"][3]["status"] = "invalid".into();
+            failed["challenges"][3]["error"] = serde_json::json!({
+                "type": "urn:ietf:params:acme:error:dns",
+                "detail": "no such host"
+            });
+            let certificate = CannedResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"CERT-CHAIN".to_vec(),
+            };
+            let polled = order(if validates { "ready" } else { "invalid" });
+            let table = ResponseTable::new()
+                .with_directory(base_url)
+                .with_new_nonce("nonce-order-1") // lgtm[rust/hard-coded-cryptographic-value]
+                .with_new_account_success(&format!("{base_url}/acme/acct/1"))
+                .with(
+                    "POST",
+                    "/acme/new-order",
+                    json(201, Some("/acme/order/1"), order("pending")),
+                )
+                .with("POST", "/acme/authz/1", json(200, None, authz))
+                .with("POST", "/acme/chall/http-01", json(200, None, challenge))
+                .on("POST", "/acme/chall/http-01", told)
+                .with("POST", "/acme/order/1", json(200, None, polled))
+                .with("POST", "/acme/finalize/1", json(200, None, order("valid")))
+                .with("POST", "/acme/cert/1", certificate);
+            if validates {
+                table
+            } else {
+                table.with_later("POST", "/acme/authz/1", json(200, None, failed))
+            }
+        })
+        .await
+    }
+
+    /// An account at `ca`, with the client which is used with or without a CA file: only the
+    /// roots which it trusts differ.
+    async fn account_at(
+        ca: &crate::acme::account_test_server::MockAcmeServer,
+    ) -> instant_acme::Account {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca.ca_cert_pem()).expect("write ca cert");
+        crate::acme::account::load_or_create_account(
+            &ca.directory_uri(),
+            "mailto:test@example.test",
+            &dir.path().join("account.json"),
+            Some(&ca_path),
+        )
+        .await
+        .expect("account")
+    }
+
+    /// With instant-acme's client, so that it reads what the CA sends.
+    #[tokio::test]
+    async fn issue_certificate_from_a_ca_which_offers_a_challenge_without_a_token() {
+        // What the CA would be answered with, when it is told to look.
+        let answer = std::sync::Arc::new(Mutex::new(None));
+        let seen = answer.clone();
+        let told = move || {
+            *seen.lock().expect("mutex lock") = challenge_store::lookup("token-issued-http-01")
+        };
+        let server = mock_ca("issued", true, told).await;
+        let account = account_at(&server).await;
+
+        let bundle = issue(
+            &make_config(),
+            &crate::acme::client::RealAcmeAccount(&account),
+        )
+        .await
+        .expect("issue_certificate should succeed");
+
+        assert_eq!(bundle.cert_pem, b"CERT-CHAIN".to_vec());
+        let posts = |path: &str| server.request_count("POST", path);
+        assert_eq!(posts("/acme/authz/1"), 1);
+        assert_eq!(posts("/acme/chall/http-01"), 1);
+        for unanswered in ["dns-persist-01", "tls-alpn-01", "dns-01"] {
+            assert_eq!(posts(&format!("/acme/chall/{unanswered}")), 0);
+        }
+
+        // Our key authorization is instant-acme's.
+        let identifiers = build_identifiers(&make_config().domains);
+        let mut order = account
+            .new_order(&NewOrder::new(&identifiers))
+            .await
+            .expect("order");
+        let mut authorizations = order.authorizations();
+        let mut authz = authorizations.next().await.expect("one").expect("authz");
+        let challenge = authz.challenge(ChallengeType::Http01).expect("http-01");
+        let theirs = challenge.key_authorization().as_str().to_owned();
+        assert!(theirs.starts_with("token-issued-http-01."));
+        assert_eq!(*answer.lock().expect("mutex lock"), Some(theirs));
+    }
+
+    const CHILD_DIRECTORY: &str = "ENVOY_ACME_TEST_SYSTEM_ROOTS_DIRECTORY";
+
+    /// Run by `issue_certificate_with_the_roots_of_the_system`, in a process of its own, as
+    /// those roots come from the environment. Does nothing otherwise.
+    #[tokio::test]
+    async fn system_roots_child() {
+        let Ok(directory) = std::env::var(CHILD_DIRECTORY) else {
+            return;
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("account.json");
+        let contact = "mailto:test@example.test";
+        let issued = async {
+            let account =
+                crate::acme::account::load_or_create_account(&directory, contact, &path, None)
+                    .await?;
+            let account = crate::acme::client::RealAcmeAccount(&account);
+            issue(&make_config(), &account).await
+        };
+        match issued.await {
+            Ok(bundle) => println!("RESULT ok: {}", String::from_utf8_lossy(&bundle.cert_pem)),
+            Err(e) => {
+                let class = crate::acme::backoff::classify_acme_error(&e);
+                println!("RESULT {class:?}: {e}")
+            }
+        }
+    }
+
+    /// As against Let's Encrypt: there is no CA file, so the system's roots are trusted, and the
+    /// CA offers a challenge without a token. The CA is only spoken to if one of those roots
+    /// signed for it, and not at all if there are none.
+    #[tokio::test]
+    async fn issue_certificate_with_the_roots_of_the_system() {
+        let server = mock_ca("system", true, || ()).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = |name: &str, pem: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, pem).expect("write");
+            path
+        };
+        let other = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let ours = file("ours.pem", server.ca_cert_pem());
+        let theirs = file("theirs.pem", &other.cert.pem());
+        let (none, empty_dir) = (file("none.pem", ""), tmp.path().join("empty"));
+        std::fs::create_dir(&empty_dir).expect("mkdir");
+
+        // The result which the child prints, with these as the system's roots.
+        let with_roots = |cert_file: std::path::PathBuf, cert_dir: Option<std::path::PathBuf>| {
+            let directory = server.directory_uri();
+            async move {
+                let (_, name) = module_path!().split_once("::").expect("a module");
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", &format!("{name}::system_roots_child")])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env(CHILD_DIRECTORY, directory)
+                    .env("SSL_CERT_FILE", cert_file)
+                    .env_remove("SSL_CERT_DIR");
+                if let Some(dir) = cert_dir {
+                    child.env("SSL_CERT_DIR", dir);
+                }
+                // The server answers it meanwhile.
+                let output = tokio::task::spawn_blocking(move || child.output())
+                    .await
+                    .expect("join")
+                    .expect("run the child");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                // It didn't panic.
+                assert!(output.status.success(), "{stdout}");
+                let result = stdout.lines().find_map(|l| l.split_once("RESULT "));
+                result.expect("a result").1.to_owned()
+            }
+        };
+        let requests = |method: &str, path: &str| server.request_count(method, path);
+
+        assert_eq!(with_roots(ours, None).await, "ok: CERT-CHAIN");
+        assert_eq!(requests("GET", "/directory"), 1);
+        // The authorization which has the challenge without a token was read, and answered.
+        assert_eq!(requests("POST", "/acme/authz/1"), 1);
+        assert_eq!(requests("POST", "/acme/chall/http-01"), 1);
+        assert_eq!(requests("POST", "/acme/cert/1"), 1);
+
+        // Not verified, so nothing is asked. It is tried again at the next tick.
+        let refused = with_roots(theirs, None).await;
+        assert!(refused.starts_with("Transient: "), "{refused}");
+        assert_eq!(requests("GET", "/directory"), 1);
+
+        let refused = with_roots(none, Some(empty_dir)).await;
+        assert!(refused.starts_with("Transient: "), "{refused}");
+        assert!(
+            refused.contains("no native root CA certificates found"),
+            "{refused}"
+        );
+        assert_eq!(requests("GET", "/directory"), 1);
+    }
+
+    /// The reasons are those of the authorizations, which are asked for again once the order
+    /// has failed: instant-acme has to ask the CA, and not answer with what it had.
+    #[tokio::test]
+    async fn issue_certificate_says_why_a_ca_did_not_validate() {
+        let server = mock_ca("invalid", false, || ()).await;
+        let account = account_at(&server).await;
+
+        let error = issue(
+            &make_config(),
+            &crate::acme::client::RealAcmeAccount(&account),
+        )
+        .await
+        .expect_err("expected failure");
+
+        assert_eq!(
+            error.to_string(),
+            "validation failed: example.test: API error: no such host (urn:ietf:params:acme:error:dns)"
+        );
+        assert_eq!(server.request_count("POST", "/acme/authz/1"), 2);
     }
 
     #[test]
@@ -466,6 +780,36 @@ mod tests {
     }
 
     #[test]
+    fn build_csr_names_the_domains_and_nothing_else() {
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        use x509_parser::prelude::{FromDer, X509CertificationRequest};
+
+        let domains = ["a.test", "*.b.test"].map(str::to_owned).to_vec();
+        let (_, csr_der) = build_csr(&domains).expect("build_csr failed");
+        let (_, csr) = X509CertificationRequest::from_der(&csr_der).expect("a request");
+
+        // Let's Encrypt takes a common name for one of the domains, and refuses rcgen's.
+        let subject = &csr.certification_request_info.subject;
+        assert_eq!(subject.iter().count(), 0, "subject: {subject}");
+        let rcgen = b"rcgen";
+        assert!(!csr_der.windows(rcgen.len()).any(|w| w == rcgen));
+
+        let mut names = Vec::new();
+        for extension in csr.requested_extensions().expect("extensions") {
+            let ParsedExtension::SubjectAlternativeName(san) = extension else {
+                continue;
+            };
+            for name in &san.general_names {
+                let GeneralName::DNSName(name) = name else {
+                    panic!("not a DNS name: {name:?}");
+                };
+                names.push(name.to_string());
+            }
+        }
+        assert_eq!(names, domains);
+    }
+
+    #[test]
     fn build_csr_multiple_domains() {
         let domains = ["a.test", "b.test"].map(str::to_owned).to_vec();
         let (_, csr_der) = build_csr(&domains).expect("build_csr failed");
@@ -542,13 +886,13 @@ mod tests {
                 set_challenge_ready_result: None,
                 set_challenge_ready_delay_ms: 0,
                 refresh_statuses: statuses.into(),
-                refresh_state: OrderState {
-                    status: OrderStatus::Pending,
-                    authorizations: Vec::new(),
-                    error: None,
-                    finalize: "https://acme.test/finalize".to_string(),
-                    certificate: Some("https://acme.test/cert".to_string()),
-                },
+                refresh_state: serde_json::from_value(serde_json::json!({
+                    "status": "pending",
+                    "authorizations": [],
+                    "finalize": "https://acme.test/finalize",
+                    "certificate": "https://acme.test/cert"
+                }))
+                .expect("fixture must deserialise"),
                 finalize_response: Some(Ok(())),
                 certificate_responses: VecDeque::from([Ok(Some("CERT-CHAIN".to_string()))]),
                 key_auth_stash: "default-key-auth-for-tests".to_string(),
@@ -713,12 +1057,11 @@ mod tests {
         let mut order = MockAcmeOrder::with_statuses(vec![OrderStatus::Invalid]);
         order.failed_authorizations = vec![
             make_authz("valid", "a.test", &["http-01"]),
-            serde_json::from_value(serde_json::json!({
+            authz_of(serde_json::json!({
                 "status": "invalid",
                 "identifier": {"type": "dns", "value": "b.test"},
                 "challenges": [{"type": "http-01", "url": "https://acme.test/chal/0", "token": "t", "status": "invalid", "error": problem("no such host")}]
-            }))
-            .unwrap(),
+            })),
         ];
         assert_eq!(
             why(order).await,

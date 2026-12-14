@@ -15,7 +15,8 @@ async-trait = "0.1"
 # Envoy v1.38.x SDK path (dynamic modules Rust SDK is consumed from Envoy repo tags).
 envoy-proxy-dynamic-modules-rust-sdk = { workspace = true }
 envoy-dynmod-logger = { path = "../envoy-dynmod-logger" }
-instant-acme = "0.7"
+# Its own HTTPS client (`hyper-rustls`) isn't used: see `acme/account.rs`.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 rcgen = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
@@ -35,7 +36,7 @@ tempfile = "3"
 # Custom HTTPS client for user-supplied CA cert (e.g. Pebble in integration tests).
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 rustls = "0.23"
 rustls-pemfile = "2"
 http-body-util = "0.1"
