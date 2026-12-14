@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- If an attempt fails once the CA has been told to validate, the next one is 15
+  minutes later, and then less and less often, rather than at every tick, so
+  that it doesn't use up the CA's limits. The CA's reason is logged. See
+  `docs/operator/configuration.md`.
+- The certificate there is, if it is still valid, is now published while it is
+  due for renewal too, while backing off, and if it lacks a name which was added.
 - **Breaking:** `FilesystemSink` now writes only `<first-domain>.secret.yaml`
   with the certificate chain and private key embedded as `inline_string` values.
   The standalone `<first-domain>.cert.pem` and `<first-domain>.key.pem` files

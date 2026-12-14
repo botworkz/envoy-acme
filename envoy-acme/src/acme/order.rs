@@ -12,6 +12,7 @@ use instant_acme::{
 use rcgen::{CertificateParams, KeyPair};
 use tokio::time::{sleep, Duration};
 
+use crate::acme::backoff::Attempt;
 use crate::acme::client::AcmeAccount;
 use crate::cert_sink::CertBundle;
 use crate::challenge_store;
@@ -90,6 +91,16 @@ fn classify_poll_status(status: OrderStatus) -> PollDecision {
     }
 }
 
+/// Why the CA could not validate each domain it could not, as it says.
+fn validation_errors(authorizations: &[Authorization]) -> Vec<String> {
+    let of_domain = |authz: &Authorization| {
+        let Identifier::Dns(domain) = &authz.identifier;
+        let error = authz.challenges.iter().find_map(|c| c.error.as_ref())?;
+        Some(format!("{domain}: {error}"))
+    };
+    authorizations.iter().filter_map(of_domain).collect()
+}
+
 /// Generate a fresh key pair and serialize a CSR for the given domains.
 ///
 /// Returns `(key_pair, csr_der)` where `csr_der` is the DER-encoded
@@ -124,9 +135,12 @@ fn assemble_bundle(
 // formatting/signing and transport lifecycle. v0 keeps instant-acme's client on a dedicated runtime
 // thread and uses the in-process HTTP filter for HTTP-01 challenge responses.
 /// Submit an ACME order for all domains in `config`, respond to HTTP-01 challenges, and return the issued [`CertBundle`].
+///
+/// `attempt` begins when the CA is about to be told to validate, or to issue.
 pub async fn issue_certificate(
     config: &AcmeConfig,
     account: &dyn AcmeAccount,
+    attempt: &Attempt,
 ) -> Result<CertBundle, AcmeError> {
     let identifiers = build_identifiers(&config.domains);
 
@@ -144,6 +158,8 @@ pub async fn issue_certificate(
 
     let authorizations = order.authorizations().await?;
 
+    // All of them first, so that nothing has begun if one can't be answered.
+    let mut challenge_urls = Vec::new();
     for authz in &authorizations {
         match evaluate_authorization(authz)? {
             AuthorizationAction::Skip => continue,
@@ -151,9 +167,14 @@ pub async fn issue_certificate(
                 let key_auth = order.key_authorization(challenge);
                 challenge_store::insert(challenge.token.clone(), key_auth);
                 guard.push(challenge.token.clone());
-                order.set_challenge_ready(&challenge.url).await?;
+                challenge_urls.push(&challenge.url);
             }
         }
+    }
+
+    attempt.begin().await?;
+    for url in challenge_urls {
+        order.set_challenge_ready(url).await?;
     }
 
     let mut ready = false;
@@ -164,13 +185,21 @@ pub async fn issue_certificate(
                 ready = true;
                 break;
             }
-            PollDecision::Abort => break,
+            PollDecision::Abort => {
+                let error = state.error.as_ref().map(ToString::to_string);
+                let reasons = validation_errors(&order.authorizations().await.unwrap_or_default());
+                return Err(AcmeError::ValidationFailed(if reasons.is_empty() {
+                    error.unwrap_or_else(|| "the CA gave no reason".to_string())
+                } else {
+                    reasons.join("; ")
+                }));
+            }
             PollDecision::Wait => sleep(POLL_INTERVAL).await,
         }
     }
 
     if !ready {
-        return Err(AcmeError::OrderFailed(
+        return Err(AcmeError::ValidationFailed(
             "timed out waiting for ready authorization".to_string(),
         ));
     }
@@ -197,6 +226,62 @@ mod tests {
     use instant_acme::{Authorization, ChallengeType, Identifier, OrderState};
     use std::collections::VecDeque;
     use std::sync::Mutex;
+
+    async fn issue(
+        config: &AcmeConfig,
+        account: &dyn AcmeAccount,
+    ) -> Result<CertBundle, AcmeError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        issue_certificate(
+            config,
+            account,
+            &Attempt::new(dir.path(), Default::default()),
+        )
+        .await
+    }
+
+    /// Issues `order`, and returns whether the attempt had begun, and whether it succeeded.
+    async fn begins(order: MockAcmeOrder) -> (bool, bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let attempt = Attempt::new(dir.path(), Default::default());
+        let account = MockAcmeAccount {
+            new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
+        };
+        let result = issue_certificate(&make_config(), &account, &attempt).await;
+        (attempt.has_begun(), result.is_ok())
+    }
+
+    #[tokio::test]
+    async fn an_attempt_begins_before_the_ca_validates_or_issues() {
+        let error = || Some(Err(instant_acme::Error::Str("connection lost")));
+        let pending = |names: &[&str]| {
+            let of = |name: &&str| make_authz_with_token("pending", name, "http-01", name);
+            Some(Ok(names.iter().map(of).collect()))
+        };
+        let ready = || MockAcmeOrder::with_statuses(vec![OrderStatus::Ready]);
+
+        // One name can't be answered for, so the CA is told of neither.
+        let mut order = ready();
+        let mut authorizations = vec![make_authz_with_token("pending", "a", "http-01", "begins-a")];
+        authorizations.push(make_authz("pending", "b", &["dns-01"]));
+        order.authorizations_response = Some(Ok(authorizations));
+        assert_eq!(begins(order).await, (false, false));
+
+        let mut order = ready();
+        order.authorizations_response = pending(&["begins-b"]);
+        order.set_challenge_ready_result = error();
+        assert_eq!(begins(order).await, (true, false));
+
+        // Validated before, so that only the certificate is asked for.
+        let mut order = ready();
+        order.finalize_response = error();
+        assert_eq!(begins(order).await, (true, false));
+
+        let mut order = ready();
+        order.certificate_responses = [Err(instant_acme::Error::Str("connection lost"))].into();
+        assert_eq!(begins(order).await, (true, false));
+        assert_eq!(begins(ready()).await, (true, true));
+    }
 
     fn make_authz(status: &str, domain: &str, challenge_types: &[&str]) -> Authorization {
         let challenges: Vec<serde_json::Value> = challenge_types
@@ -434,6 +519,7 @@ mod tests {
 
     struct MockAcmeOrder {
         authorizations_response: Option<Result<Vec<Authorization>, instant_acme::Error>>,
+        failed_authorizations: Vec<Authorization>,
         /// `set_challenge_ready` returns this result (taken once) and then `Ok(())`.
         set_challenge_ready_result: Option<Result<(), instant_acme::Error>>,
         /// If non-zero, `set_challenge_ready` sleeps for this many milliseconds
@@ -452,6 +538,7 @@ mod tests {
         fn with_statuses(statuses: Vec<OrderStatus>) -> Self {
             Self {
                 authorizations_response: Some(Ok(vec![make_authz("valid", "example.test", &[])])),
+                failed_authorizations: Vec::new(),
                 set_challenge_ready_result: None,
                 set_challenge_ready_delay_ms: 0,
                 refresh_statuses: statuses.into(),
@@ -477,9 +564,10 @@ mod tests {
     #[async_trait]
     impl crate::acme::client::AcmeOrder for MockAcmeOrder {
         async fn authorizations(&mut self) -> Result<Vec<Authorization>, instant_acme::Error> {
+            // Asked again for the reasons, once the order has failed.
             self.authorizations_response
                 .take()
-                .expect("authorizations called once")
+                .unwrap_or_else(|| Ok(std::mem::take(&mut self.failed_authorizations)))
         }
 
         fn key_authorization(&self, _challenge: &Challenge) -> String {
@@ -538,7 +626,7 @@ mod tests {
                 OrderStatus::Ready,
             ]))))),
         };
-        let bundle = issue_certificate(&make_config(), &account)
+        let bundle = issue(&make_config(), &account)
             .await
             .expect("issue_certificate should succeed");
         assert_eq!(bundle.cert_pem, b"CERT-CHAIN".to_vec());
@@ -559,7 +647,7 @@ mod tests {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
 
-        let bundle = issue_certificate(&make_config(), &account)
+        let bundle = issue(&make_config(), &account)
             .await
             .expect("should succeed");
 
@@ -584,14 +672,11 @@ mod tests {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
 
-        let err = issue_certificate(&make_config(), &account)
+        let err = issue(&make_config(), &account)
             .await
-            .expect_err("should fail with timeout waiting for ready authorization");
+            .expect_err("should fail as the order is invalid");
 
-        assert!(matches!(
-            err,
-            AcmeError::OrderFailed(ref msg) if msg.contains("timed out waiting for ready authorization")
-        ));
+        assert!(matches!(err, AcmeError::ValidationFailed(_)), "{err:?}");
         assert!(
             challenge_store::lookup(token).is_none(),
             "token should be removed after ready-timeout path"
@@ -603,7 +688,7 @@ mod tests {
         let account = MockAcmeAccount {
             new_order_result: Mutex::new(Some(Err(instant_acme::Error::Str("new-order-error")))),
         };
-        let err = issue_certificate(&make_config(), &account)
+        let err = issue(&make_config(), &account)
             .await
             .expect_err("expected failure");
         assert!(matches!(
@@ -613,19 +698,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_certificate_refresh_invalid_returns_not_ready_message() {
-        let account = MockAcmeAccount {
-            new_order_result: Mutex::new(Some(Ok(Box::new(MockAcmeOrder::with_statuses(vec![
-                OrderStatus::Invalid,
-            ]))))),
+    async fn issue_certificate_says_why_validation_failed() {
+        let why = |order: MockAcmeOrder| async move {
+            let account = MockAcmeAccount {
+                new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
+            };
+            issue(&make_config(), &account)
+                .await
+                .expect_err("expected failure")
+                .to_string()
         };
-        let err = issue_certificate(&make_config(), &account)
-            .await
-            .expect_err("expected failure");
-        assert!(matches!(
-            err,
-            AcmeError::OrderFailed(ref m) if m == "timed out waiting for ready authorization"
-        ));
+        let problem = |detail: &str| serde_json::json!({"type": "urn:ietf:params:acme:error:dns", "detail": detail});
+        // The CA's reason for each domain which failed.
+        let mut order = MockAcmeOrder::with_statuses(vec![OrderStatus::Invalid]);
+        order.failed_authorizations = vec![
+            make_authz("valid", "a.test", &["http-01"]),
+            serde_json::from_value(serde_json::json!({
+                "status": "invalid",
+                "identifier": {"type": "dns", "value": "b.test"},
+                "challenges": [{"type": "http-01", "url": "https://acme.test/chal/0", "token": "t", "status": "invalid", "error": problem("no such host")}]
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(
+            why(order).await,
+            "validation failed: b.test: API error: no such host (urn:ietf:params:acme:error:dns)"
+        );
+        // Else that of the order, if it has one.
+        let mut order = MockAcmeOrder::with_statuses(vec![OrderStatus::Invalid]);
+        order.refresh_state.error = Some(serde_json::from_value(problem("order refused")).unwrap());
+        assert!(why(order).await.contains("order refused"));
+        let order = MockAcmeOrder::with_statuses(vec![OrderStatus::Invalid]);
+        assert_eq!(why(order).await, "validation failed: the CA gave no reason");
     }
 
     #[tokio::test]
@@ -635,7 +739,7 @@ mod tests {
         let account = MockAcmeAccount {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
-        let err = issue_certificate(&make_config(), &account)
+        let err = issue(&make_config(), &account)
             .await
             .expect_err("expected failure");
         assert!(matches!(
@@ -652,7 +756,7 @@ mod tests {
         let account = MockAcmeAccount {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
-        let err = issue_certificate(&make_config(), &account)
+        let err = issue(&make_config(), &account)
             .await
             .expect_err("expected failure");
         assert!(matches!(
@@ -671,7 +775,7 @@ mod tests {
                 OrderStatus::Ready,
             ]))))),
         };
-        let bundle = issue_certificate(&make_config(), &account)
+        let bundle = issue(&make_config(), &account)
             .await
             .expect("should succeed after polling");
         assert_eq!(bundle.cert_pem, b"CERT-CHAIN".to_vec());
@@ -689,7 +793,7 @@ mod tests {
         let account = MockAcmeAccount {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
-        let bundle = issue_certificate(&make_config(), &account)
+        let bundle = issue(&make_config(), &account)
             .await
             .expect("should succeed on second certificate poll");
         assert_eq!(bundle.cert_pem, b"CERT-CHAIN".to_vec());
@@ -709,7 +813,7 @@ mod tests {
                 OrderStatus::Ready,
             ]))))),
         };
-        issue_certificate(&make_config(), &account)
+        issue(&make_config(), &account)
             .await
             .expect("should succeed");
         assert!(
@@ -731,7 +835,7 @@ mod tests {
         let account = MockAcmeAccount {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
-        let _ = issue_certificate(&make_config(), &account).await;
+        let _ = issue(&make_config(), &account).await;
         assert!(
             challenge_store::lookup(TOKEN).is_none(),
             "token '{TOKEN}' must be removed after Err propagation via ?"
@@ -754,7 +858,7 @@ mod tests {
         let handle = tokio::spawn({
             let account = account.clone();
             let config = config.clone();
-            async move { issue_certificate(&config, account.as_ref()).await }
+            async move { issue(&config, account.as_ref()).await }
         });
         sleep(Duration::from_millis(50)).await;
         assert!(
@@ -783,11 +887,7 @@ mod tests {
             new_order_result: Mutex::new(Some(Ok(Box::new(order)))),
         };
         let config = make_config();
-        let result = tokio::time::timeout(
-            Duration::from_millis(5),
-            issue_certificate(&config, &account),
-        )
-        .await;
+        let result = tokio::time::timeout(Duration::from_millis(5), issue(&config, &account)).await;
         assert!(
             result.is_err(),
             "timeout must have fired (expected Elapsed)"
