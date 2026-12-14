@@ -29,6 +29,9 @@ bootstrap_extensions:
             type: filesystem
             cert_dir: /var/lib/envoy-acme/certs
             layout: per_domain
+            pem:
+              dir: /var/lib/envoy-acme/pem
+              group: 2000
         log:
           level: info
 

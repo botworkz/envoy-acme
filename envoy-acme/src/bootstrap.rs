@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use rand::Rng;
 
 use crate::acme::{inspect_state, StateSummary};
+use crate::cert_sink::pem::PemSink;
 use crate::config::Config;
 use crate::errors::RuntimeError;
 use crate::metrics;
@@ -43,6 +44,13 @@ impl AcmeBootstrapConfig {
             (&config.acme.cert_sink.cert_dir, "acme.cert_sink.cert_dir"),
         ] {
             if let Err(e) = probe_writable(dir, label) {
+                tracing::error!(error = %e, "envoy-acme: bootstrap probe failed");
+                return Err(RuntimeError::Bootstrap(e));
+            }
+        }
+        if let Some(pem) = &config.acme.cert_sink.pem {
+            if let Err(e) = PemSink::new(pem).probe() {
+                let e = format!("acme.cert_sink.pem: {e}");
                 tracing::error!(error = %e, "envoy-acme: bootstrap probe failed");
                 return Err(RuntimeError::Bootstrap(e));
             }
@@ -422,6 +430,7 @@ mod tests {
                     sink_type: "filesystem".into(),
                     cert_dir: cert_dir.to_path_buf(),
                     layout: Layout::PerDomain,
+                    pem: None,
                 },
                 tick_seconds: 60,
                 issuance_timeout_seconds: 120,
@@ -874,6 +883,28 @@ mod tests {
                 msg.contains("acme.cert_sink.cert_dir"),
                 "error should name the offending field, got: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn new_bootstrap_config_pem_dir_not_writable() {
+        let _guard = metrics::test_lock();
+        metrics::reset_test_state();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let mut config = test_config(&tmp.path().join("state"), &tmp.path().join("certs"));
+        config.acme.cert_sink.pem = Some(crate::config::PemConfig {
+            dir: file.join("pem"),
+            group: None,
+        });
+        match AcmeBootstrapConfig::new(&mut MockEnvoyBootstrapExtensionConfig::new(), config) {
+            Err(RuntimeError::Bootstrap(msg)) => {
+                assert!(msg.contains("acme.cert_sink.pem"), "{msg}")
+            }
+            Err(e) => panic!("expected RuntimeError::Bootstrap, got: {e:?}"),
+            Ok(_) => panic!("should have failed with a pem dir which cannot be made"),
         }
     }
 

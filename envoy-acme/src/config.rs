@@ -348,6 +348,20 @@ pub struct CertSinkConfig {
     /// File layout strategy used to arrange certificate files within `cert_dir`.
     #[serde(default)]
     pub layout: Layout,
+    /// Also write PEM files, for servers other than Envoy; not written if unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pem: Option<PemConfig>,
+}
+
+/// Where, and for whom, PEM files are written.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PemConfig {
+    /// Directory they are written in, one directory for each certificate.
+    pub dir: PathBuf,
+    /// Numeric id of a group which can read them; only Envoy's user can if unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
 }
 
 /// Layout strategy controlling how [`FilesystemSink`](crate::cert_sink::filesystem::FilesystemSink) arranges cert files on disk.
@@ -1008,6 +1022,7 @@ acme:
                 sink_type: "filesystem".to_string(),
                 cert_dir: std::path::PathBuf::from("/tmp/certs"),
                 layout: Layout::PerDomain,
+                pem: None,
             },
             tick_seconds: 60,
             issuance_timeout_seconds: 120,
@@ -1168,6 +1183,22 @@ aceme:
             msg.contains("aceme"),
             "error should name the unknown field, got: {msg}"
         );
+    }
+
+    #[test]
+    fn parses_where_pem_files_are_written() {
+        let parse = |pem: &str| {
+            let yaml = format!(
+                "acme:\n  directory_profile: staging\n  contact: mailto:a@b.test\n  domains: [a.test]\n  state_dir: /s\n  cert_sink:\n    type: filesystem\n    cert_dir: /c\n{pem}"
+            );
+            Config::from_bytes(yaml.as_bytes()).map(|config| config.acme.cert_sink.pem)
+        };
+        assert!(parse("").unwrap().is_none());
+        let pem = parse("    pem: {dir: /p, group: 2000}\n").unwrap().unwrap();
+        assert_eq!((pem.dir, pem.group), (PathBuf::from("/p"), Some(2000)));
+        assert_eq!(parse("    pem: {dir: /p}\n").unwrap().unwrap().group, None);
+        assert!(parse("    pem: {}\n").is_err());
+        assert!(parse("    pem: {dir: /p, gruop: 1}\n").is_err());
     }
 
     // Unknown key inside cert_sink alongside valid keys

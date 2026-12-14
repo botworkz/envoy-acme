@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the module in Envoy against Pebble: a certificate for two names is
-# issued over HTTP-01, and served.
+# issued over HTTP-01, served, and written as PEM files.
 #
 # ENVOY_IMAGE chooses the Envoy to test, such as envoyproxy/envoy:v1.40.2.
 # It has its own compose project and ports, so it can run beside `make up`. For
@@ -78,3 +78,20 @@ for name in "${NAMES[@]}"; do
     done
     echo "ok: ${name} served, with a certificate for every name"
 done
+
+pem=/var/lib/envoy-acme/pem/${NAMES[0]}
+in_envoy () {
+    docker compose exec -T envoy "$@"
+}
+
+in_envoy cat "${pem}/current/fullchain.pem" > "${TMP}/fullchain.pem"
+served "${NAMES[0]}" | cmp - <(openssl x509 -in "${TMP}/fullchain.pem")
+cmp <(openssl x509 -in "${TMP}/fullchain.pem" -noout -pubkey) <(in_envoy cat "${pem}/current/privkey.pem" | openssl pkey -pubout)
+[[ "$(in_envoy stat -L -c '%a %g' "${pem}/current/privkey.pem")" == "640 2000" ]]
+echo "ok: the PEM files are those served"
+
+# The certificate is published again at each tick, every 5 seconds here.
+link=$(in_envoy stat -c '%i' "${pem}/current")
+sleep 12
+[[ "$(in_envoy stat -c '%i' "${pem}/current")" == "$link" ]]
+echo "ok: the PEM files are only written when they change"

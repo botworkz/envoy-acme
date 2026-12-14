@@ -77,8 +77,8 @@ COPY config/pebble-certs /etc/envoy/pebble-certs
 # Hand /var/lib/envoy-acme to the envoy user so the unprivileged process
 # can write account.json, cert.pem, key.pem and *.secret.yaml. The COPY
 # above leaves the tree owned by root:root which would EACCES on first
-# tick.
+# tick. pem is there for a volume mounted at it, which then gets its owner.
 USER root
-RUN chown -R envoy:envoy /var/lib/envoy-acme
+RUN mkdir -p /var/lib/envoy-acme/pem && chown -R envoy:envoy /var/lib/envoy-acme
 USER envoy
 CMD ["envoy", "-c", "/etc/envoy/bootstrap.yaml", "--service-cluster", "envoy-acme-demo"]

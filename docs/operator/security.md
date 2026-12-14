@@ -64,6 +64,9 @@ This check is Unix-only.  On non-Unix targets it is a compile-time no-op.
 the file embeds the private key as an `inline_string`.  Only the process user
 (typically `envoy`, uid `101`) can read it.
 
+With `cert_sink.pem`, the private key is also written to `privkey.pem`. Only the
+process user can read it, unless `group` is set: then that group can too.
+
 If you need to inspect the embedded certificate manually, extract it with:
 
 ```bash

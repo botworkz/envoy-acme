@@ -149,6 +149,41 @@ The SDS `path_config_source` in the Envoy listener must point at
 Envoy reads the single cert file, which contains both SANs, and presents it
 to clients regardless of which of the configured names they connect to.
 
+### PEM files for other servers (`cert_sink.pem`)
+
+To use the certificate in a server other than Envoy, such as a mail server, have
+it written as PEM files too:
+
+```yaml
+  cert_sink:
+    type: filesystem
+    cert_dir: /var/lib/envoy-acme/certs
+    pem:
+      dir: /var/lib/envoy-acme/pem
+      group: 2000
+```
+
+- `dir`: where they are written. Envoy's user has to be able to write to it, or
+  Envoy doesn't start. Docker makes a new volume root's, unless the image has the
+  directory already, as the image built here does. The files to use are
+  `<dir>/<first-domain>/current/fullchain.pem` and `privkey.pem`.
+- `group` (optional): the numeric id of a group which can read them. Envoy's
+  user has to be in that group (in Docker, `--group-add` or compose's
+  `group_add`). Envoy's own image starts as root and drops such groups when it
+  switches to the `envoy` user, so start the container as that user (`--user
+  envoy`, or compose's `user: envoy`). Without `group`, only Envoy's user can
+  read the files.
+
+`current` is a link to a directory which holds both files, and is switched only
+when the certificate changes. That is the sign to reload. A server which reads
+them just as it is switched can get the old certificate with the new key, until
+it reloads; to rule that out, resolve `current` once and read both files from
+there. The directory before is kept for this, and older ones are removed.
+
+If the server runs in another container, mount the whole of `dir`, not
+`current`, or it won't see the link change. Give it only this directory:
+`state_dir` also holds the ACME account key.
+
 > **Note:** if you need an explicit cert name independent of the domain list
 > order, a `cert_name` config field may be added in a future release.  For
 > now, reorder `domains` so the desired name comes first.
