@@ -1,15 +1,35 @@
 ARG RUST_VERSION=1.93
-FROM rust:${RUST_VERSION}-bullseye AS build
+# Any Envoy from v1.38, the SDK's version, on.
+ARG ENVOY_IMAGE=envoyproxy/envoy:v1.38-latest
+
+FROM rust:${RUST_VERSION}-bookworm AS rust
+
+# The same base as Envoy's image, so that the module needs no newer glibc than
+# Envoy's image has.
+FROM ubuntu:22.04 AS build
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
+      ca-certificates \
       clang \
+      gcc \
+      git \
+      libc6-dev \
       libclang-dev \
       openssl \
       pkg-config \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cargo build --release --target=x86_64-unknown-linux-gnu
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --target=x86_64-unknown-linux-gnu -p envoy_acme \
+ && cp target/x86_64-unknown-linux-gnu/release/libenvoy_acme.so /libenvoy_acme.so
 
 # Self-signed placeholders so Envoy's `path_config_source` resolves at
 # startup for both the production bootstrap (example.test) and the
@@ -44,12 +64,12 @@ RUN mkdir -p /sds-placeholder \
     done \
  && rm -f /tmp/*.pem
 
-FROM envoyproxy/envoy:v1.38-latest
+FROM ${ENVOY_IMAGE}
 # ENVOY_UID is intentionally not used in the chown below; it exists as an
 # override surface for downstream FROM users who rebase on a base image where
 # the envoy user is mapped to a different uid (pass --build-arg ENVOY_UID=...).
 ARG ENVOY_UID=101
-COPY --from=build /src/target/x86_64-unknown-linux-gnu/release/libenvoy_acme.so /etc/envoy/modules/libenvoy_acme.so
+COPY --from=build /libenvoy_acme.so /etc/envoy/modules/libenvoy_acme.so
 COPY --from=build /sds-placeholder/ /var/lib/envoy-acme/certs/
 COPY envoy/bootstrap.yaml /etc/envoy/bootstrap.yaml
 COPY config/example.yaml /etc/envoy/envoy-acme.yaml

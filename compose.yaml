@@ -5,7 +5,7 @@ services:
     # via the management API on :8055 after the stack is up.
     command: -defaultIPv4 "" -defaultIPv6 ""
     ports:
-    - "8055:8055"
+    - "127.0.0.1:${CHALLTESTSRV_PORT:-8055}:8055"
 
   pebble:
     image: ghcr.io/letsencrypt/pebble:latest
@@ -20,8 +20,8 @@ services:
       PEBBLE_VA_NOSLEEP: "1"
       PEBBLE_VA_ALWAYS_VALID: "0"
     ports:
-    - "14000:14000"
-    - "15000:15000"
+    - "127.0.0.1:${PEBBLE_PORT:-14000}:14000"
+    - "127.0.0.1:${PEBBLE_MANAGEMENT_PORT:-15000}:15000"
 
   # Healthcheck-only sidecar for pebble's HTTPS directory endpoint.
   #
@@ -54,15 +54,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        ENVOY_IMAGE: ${ENVOY_IMAGE:-envoyproxy/envoy:v1.38-latest}
     depends_on:
       pebble-ready:
         condition: service_healthy
       upstream:
         condition: service_started
     ports:
-    - "8080:80"
-    - "8443:443"
-    - "9901:9901"
+    - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    - "127.0.0.1:${HTTPS_PORT:-8443}:443"
+    - "127.0.0.1:${ADMIN_PORT:-9901}:9901"
     volumes:
     - ./envoy/bootstrap.test.yaml:/etc/envoy/bootstrap.yaml:ro
     environment:
